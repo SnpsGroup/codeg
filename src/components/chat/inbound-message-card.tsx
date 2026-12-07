@@ -82,6 +82,12 @@ export function InboundMessageCard({
         {message.text}
       </pre>
 
+      {message.sanitized && (
+        <p className="text-xs text-amber-600 dark:text-amber-400">
+          {t("sanitized")}
+        </p>
+      )}
+
       <p className="text-xs text-muted-foreground">
         {message.wants_reply ? t("wantsReply") : t("hint")}
       </p>

@@ -4496,6 +4496,7 @@
         "queued": "+{count} en cola",
         "hint": "Al aprobar, este texto se envía al agente como un mensaje tuyo.",
         "wantsReply": "El remitente pidió una respuesta. Si apruebas, el agente podrá responderle.",
+        "sanitized": "Se eliminaron caracteres ocultos (caracteres de formato o etiquetas invisibles) de este mensaje. Lo que ves es lo que recibirá el agente.",
         "approve": "Aprobar",
         "reject": "Rechazar",
         "submitError": "No se pudo completar. Inténtalo de nuevo."
@@ -13516,6 +13517,7 @@
     "username": "Usuario",
     "password": "Contraseña",
     "passwordStored": "Guardada. Déjala vacía para conservarla.",
+    "passwordRequired": "Introduce la contraseña: la guardada solo se usa con la URL y el usuario guardados.",
     "saveNote": "Guardar finaliza todas las suscripciones activas.",
     "save": "Guardar",
     "saved": "Guardado",

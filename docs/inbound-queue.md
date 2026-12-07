@@ -11,7 +11,10 @@ in that conversation.
 1. **Settings › Message Queue**: broker URL (`amqps://host:5671/vhost`),
    username and password, then enable. Plain `amqp://` is accepted only for
    `localhost`. The password is kept in the OS keyring (desktop) or
-   `tokens.json` (server), never in the database.
+   `tokens.json` (server), never in the database. It is only used with the URL
+   and username it was saved with: testing another broker or user requires
+   typing the password, and saving a new URL or username without one forgets
+   the stored password.
 2. In a conversation, **⋯ › External inbox › Subscribe**. Copy the address
    (`codeg.s.<32 hex>`) and give it to whoever should send.
 
@@ -33,8 +36,10 @@ Publish to the **default exchange** with the address as routing key:
 | `reply_to`, `correlation_id` | Optional. See [Replies](#replies). |
 
 Anything else is dropped (dead-lettered if the queue has a DLX, otherwise
-discarded) and logged. Control characters and bidirectional/invisible
-formatting characters are stripped from the text.
+discarded) and logged. Control characters (except newline and tab), every
+Unicode format character (bidi controls, zero-width characters, soft hyphen,
+the tag block U+E0000–E007F) and the line/paragraph separators U+2028/U+2029
+are stripped from the text; the card says when anything was removed.
 
 ```python
 import pika
@@ -54,10 +59,14 @@ cards are pending per conversation.
 ## Replies
 
 If a message carries `reply_to`, the card says so. Approving that message also
-authorises the agent to answer it: the agent gets a `reply_external_message`
-tool that takes the message id and a text. The reply is published to the
-default exchange with routing key = your `reply_to`, your `correlation_id`,
-`content_type: text/plain` and `type: codeg.reply`.
+authorises the agent to answer it **once**: the agent gets a
+`reply_external_message` tool that takes the message id and a text. The reply
+is published to the default exchange with routing key = your `reply_to`, your
+`correlation_id`, `content_type: text/plain` and `type: codeg.reply`, as a
+mandatory publish with publisher confirms. It counts as sent only when the
+broker routed and confirmed it; otherwise the tool reports an error and the
+approval stays usable for another attempt. A second reply to the same message
+is refused.
 
 The agent never chooses the destination, can only reply to messages approved
 in its own conversation, and only while the subscription is alive. Sent replies

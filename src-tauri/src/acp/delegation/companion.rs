@@ -1591,7 +1591,7 @@ async fn build_tools_call_spawn(
             // No external_handle: a sent message cannot be recalled.
             let round_trip =
                 Box::pin(async move { client_external_reply_round_trip(&socket, &req).await });
-            register_and_spawn(inflight, id, None, round_trip, render_task_ack).await
+            register_and_spawn(inflight, id, None, round_trip, render_external_reply).await
         }
         "task_complete" => {
             let verdict = arguments
@@ -4561,6 +4561,17 @@ pub fn render_task_ack(outcome: &Value) -> Value {
         "isError": false,
         "structuredContent": outcome.clone(),
     })
+}
+
+/// Map a `reply_external_message` outcome (the same `{ recorded, note? }` ack)
+/// into an MCP result. Unlike a progress report, a reply is an external side
+/// effect: one that was not sent is a tool error, so the agent cannot mistake
+/// it for a delivered reply.
+pub fn render_external_reply(outcome: &Value) -> Value {
+    let mut result = render_task_ack(outcome);
+    let sent = outcome.get("recorded").and_then(Value::as_bool) == Some(true);
+    result["isError"] = json!(!sent);
+    result
 }
 
 /// Map a `submit_result` round-trip outcome (a serialized
@@ -8548,6 +8559,25 @@ mod tests {
                 unit: ScrollUnit::Page,
             }
         );
+    }
+
+    /// A reply that was not sent is a tool error; a progress report that was
+    /// not recorded stays a plain result.
+    #[test]
+    fn an_unsent_external_reply_is_a_tool_error() {
+        let sent = render_external_reply(&json!({ "recorded": true, "note": "Reply sent." }));
+        assert_eq!(sent["isError"], json!(false));
+        assert_eq!(sent["content"][0]["text"], json!("Reply sent."));
+        for outcome in [
+            json!({ "recorded": false, "note": "no approved external message" }),
+            json!({ "note": "garbled" }),
+        ] {
+            let failed = render_external_reply(&outcome);
+            assert_eq!(failed["isError"], json!(true), "{outcome}");
+            assert_eq!(failed["structuredContent"], outcome);
+        }
+        let report = render_task_ack(&json!({ "recorded": false, "note": "no task" }));
+        assert_eq!(report["isError"], json!(false));
     }
 
     /// An action's result says how sure it is; "unverifiable" sends the agent

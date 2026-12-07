@@ -42,9 +42,10 @@ pub async fn set_inbound_queue_settings(
 }
 
 pub async fn test_inbound_queue_connection(
+    Extension(state): Extension<Arc<AppState>>,
     Json(params): Json<SettingsParams>,
 ) -> Result<Json<()>, AppCommandError> {
-    test_inbound_queue_connection_core(params.settings, params.password).await?;
+    test_inbound_queue_connection_core(&state.db.conn, params.settings, params.password).await?;
     Ok(Json(()))
 }
 

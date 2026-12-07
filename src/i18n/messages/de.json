@@ -4496,6 +4496,7 @@
         "queued": "+{count} weitere",
         "hint": "Mit der Genehmigung wird dieser Text als Ihre Nachricht an den Agenten gesendet.",
         "wantsReply": "Der Absender bittet um eine Antwort. Wenn Sie genehmigen, kann der Agent ihm antworten.",
+        "sanitized": "Aus dieser Nachricht wurden versteckte Zeichen (unsichtbare Formatierungs- oder Tag-Zeichen) entfernt. Was Sie sehen, erhält der Agent.",
         "approve": "Genehmigen",
         "reject": "Ablehnen",
         "submitError": "Das hat nicht geklappt. Versuchen Sie es erneut."
@@ -13516,6 +13517,7 @@
     "username": "Benutzername",
     "password": "Passwort",
     "passwordStored": "Gespeichert. Leer lassen, um es beizubehalten.",
+    "passwordRequired": "Geben Sie das Passwort ein: Das gespeicherte wird nur mit der gespeicherten URL und dem gespeicherten Benutzernamen verwendet.",
     "saveNote": "Speichern beendet alle aktiven Abonnements.",
     "save": "Speichern",
     "saved": "Gespeichert",

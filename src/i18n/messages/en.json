@@ -4496,6 +4496,7 @@
         "queued": "+{count} more",
         "hint": "Approving sends this text to the agent as your message.",
         "wantsReply": "The sender asked for a reply. If you approve, the agent will be able to reply to them.",
+        "sanitized": "Hidden characters (invisible formatting or tag characters) were removed from this message. What you see is what the agent will receive.",
         "approve": "Approve",
         "reject": "Reject",
         "submitError": "That did not go through. Try again."
@@ -13516,6 +13517,7 @@
     "username": "Username",
     "password": "Password",
     "passwordStored": "Stored. Leave empty to keep it.",
+    "passwordRequired": "Enter the password: the stored one is only used with the saved URL and username.",
     "saveNote": "Saving ends every active subscription.",
     "save": "Save",
     "saved": "Saved",

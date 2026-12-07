@@ -21,21 +21,33 @@ import type { InboundQueueSettings as Settings } from "@/lib/types"
 /**
  * The AMQP broker conversations subscribe their external inbox on. The
  * password is write-only: it goes to the secret store and never comes back,
- * so an empty field means "keep the stored one".
+ * so an empty field means "keep the stored one" — but only for the URL and
+ * username it was saved with. Change either and the password must be typed
+ * again (the backend enforces this; the field just says so).
  */
 export function InboundQueueSettings() {
   const t = useTranslations("InboundQueueSettings")
   const [settings, setSettings] = useState<Settings | null>(null)
+  const [saved, setSaved] = useState<Settings | null>(null)
   const [password, setPassword] = useState("")
   const [busy, setBusy] = useState<"save" | "test" | null>(null)
 
   useEffect(() => {
     getInboundQueueSettings()
-      .then(setSettings)
+      .then((value) => {
+        setSettings(value)
+        setSaved(value)
+      })
       .catch((err) => toast.error(toErrorMessage(err)))
   }, [])
 
-  if (!settings) return null
+  if (!settings || !saved) return null
+
+  const brokerChanged =
+    settings.url.trim() !== saved.url.trim() ||
+    settings.username.trim() !== saved.username.trim()
+  const storedUsable = saved.has_password && !brokerChanged
+  const passwordRequired = saved.has_password && brokerChanged && !password
 
   const patch = (change: Partial<Settings>) =>
     setSettings({ ...settings, ...change })
@@ -43,7 +55,9 @@ export function InboundQueueSettings() {
   const save = async () => {
     setBusy("save")
     try {
-      setSettings(await setInboundQueueSettings(settings, password))
+      const value = await setInboundQueueSettings(settings, password)
+      setSettings(value)
+      setSaved(value)
       setPassword("")
       toast.success(t("saved"))
     } catch (err) {
@@ -110,9 +124,21 @@ export function InboundQueueSettings() {
             type="password"
             value={password}
             autoComplete="new-password"
-            placeholder={settings.has_password ? t("passwordStored") : ""}
+            placeholder={storedUsable ? t("passwordStored") : ""}
+            aria-invalid={passwordRequired || undefined}
+            aria-describedby={
+              passwordRequired ? "inbound-queue-password-required" : undefined
+            }
             onChange={(e) => setPassword(e.target.value)}
           />
+          {passwordRequired && (
+            <p
+              id="inbound-queue-password-required"
+              className="text-xs text-amber-600 dark:text-amber-400"
+            >
+              {t("passwordRequired")}
+            </p>
+          )}
         </div>
 
         <p className="text-xs text-muted-foreground">{t("saveNote")}</p>

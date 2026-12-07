@@ -24,10 +24,13 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use lapin::options::{
     BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicPublishOptions, BasicQosOptions,
-    ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
+    ConfirmSelectOptions, ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions,
+    QueueDeleteOptions,
 };
 use lapin::types::{AMQPValue, FieldTable};
-use lapin::{Acker, BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind};
+use lapin::{
+    Acker, BasicProperties, Channel, Confirmation, Connection, ConnectionProperties, ExchangeKind,
+};
 use serde::Serialize;
 
 use crate::app_error::AppCommandError;
@@ -83,6 +86,8 @@ pub enum Classified {
     Message {
         sender: String,
         text: String,
+        /// Hidden characters were removed from the body.
+        sanitized: bool,
         reply: Option<ReplyTarget>,
     },
     /// A discovery request; answered automatically, never shown as a card.
@@ -106,24 +111,50 @@ fn reply_target(raw: &RawDelivery) -> Result<Option<ReplyTarget>, &'static str> 
     }))
 }
 
-/// Drop what could make a card (or the prompt built from it) read differently
-/// from its bytes: control characters other than newline/tab, and the bidi and
-/// invisible format characters used for visual spoofing.
+/// Characters that could make a card (or the prompt built from it) read
+/// differently from what the model receives: control characters other than
+/// newline/tab, every format (`Cf`) character — bidi overrides, zero-width
+/// characters including ZWJ, soft hyphen — the whole tag block (invisible
+/// "ASCII smuggling"), and the line/paragraph separators.
+fn is_hidden(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        // The `Cf` general category, as of Unicode 16.
+        '\u{00AD}'
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061C}'
+        | '\u{06DD}'
+        | '\u{070F}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08E2}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{110BD}'
+        | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}'
+        // Tag block, assigned or not.
+        | '\u{E0000}'..='\u{E007F}'
+        | '\u{2028}'
+        | '\u{2029}' => true,
+        c => c.is_control(),
+    }
+}
+
+/// Drop every [`is_hidden`] character.
 pub fn sanitize_text(input: &str) -> String {
-    input
-        .chars()
-        .filter(|&c| match c {
-            '\n' | '\t' => true,
-            '\u{061C}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{FEFF}' => false,
-            c => !c.is_control(),
-        })
-        .collect()
+    input.chars().filter(|&c| !is_hidden(c)).collect()
+}
+
+/// Whether [`sanitize_text`] removes anything a reader should be told about.
+/// Carriage returns are not: CRLF line endings are ordinary.
+fn hides_text(input: &str) -> bool {
+    input.chars().any(|c| c != '\r' && is_hidden(c))
 }
 
 /// The trust boundary: decide what one delivery is. Everything that is not
@@ -171,6 +202,7 @@ pub fn classify(raw: &RawDelivery) -> Classified {
         Ok(reply) => Classified::Message {
             sender,
             text,
+            sanitized: hides_text(body),
             reply,
         },
         Err(reason) => Classified::Reject(reason),
@@ -243,6 +275,8 @@ pub struct InboundMessage {
     pub text: String,
     pub received_at: DateTime<Utc>,
     pub wants_reply: bool,
+    /// Hidden characters were removed from `text`; the card says so.
+    pub sanitized: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -322,9 +356,21 @@ impl Mailbox {
         Some((pending, Some(prompt)))
     }
 
-    /// Where a reply to `message_id` may go — only for an approved message.
-    fn reply_target(&self, message_id: &str) -> Option<&Approved> {
-        self.approved.iter().find(|a| a.message_id == message_id)
+    /// Where a reply to `message_id` may go — only for an approved message,
+    /// and only once: an approval covers one reply, so the entry is taken out.
+    /// Taking it before publishing also keeps two concurrent replies from both
+    /// going out.
+    fn take_reply_target(&mut self, message_id: &str) -> Option<Approved> {
+        let index = self
+            .approved
+            .iter()
+            .position(|a| a.message_id == message_id)?;
+        self.approved.remove(index)
+    }
+
+    /// Put back an approval whose reply could not be sent, so it can be retried.
+    fn restore_reply_target(&mut self, approved: Approved) {
+        push_capped(&mut self.approved, approved);
     }
 }
 
@@ -483,6 +529,12 @@ impl InboundQueueManager {
             .basic_qos(PREFETCH, BasicQosOptions::default())
             .await
             .map_err(|e| broker_error("could not set prefetch", e))?;
+        // Replies go out on this channel; confirms are how we learn that the
+        // broker took one (lapin re-enables them after a recovery).
+        channel
+            .confirm_select(ConfirmSelectOptions::default())
+            .await
+            .map_err(|e| broker_error("could not enable publisher confirms", e))?;
 
         let mut args = FieldTable::default();
         args.insert("x-max-length".into(), AMQPValue::LongInt(QUEUE_MAX_LENGTH));
@@ -636,6 +688,7 @@ impl InboundQueueManager {
                 Classified::Message {
                     sender,
                     text,
+                    sanitized,
                     reply,
                 } => {
                     let pending = Pending {
@@ -645,6 +698,7 @@ impl InboundQueueManager {
                             text,
                             received_at: Utc::now(),
                             wants_reply: reply.is_some(),
+                            sanitized,
                         },
                         reply,
                         acker: Some(delivery.acker),
@@ -722,28 +776,31 @@ impl InboundQueueManager {
         if text.len() > MAX_BODY_BYTES {
             return Err(AppCommandError::invalid_input("reply text is too large"));
         }
-        let (channel, target, recipient) = {
-            let subs = self.lock();
-            let sub = subs.get(&conversation_id).ok_or_else(|| {
+        let (channel, approved) = {
+            let mut subs = self.lock();
+            let sub = subs.get_mut(&conversation_id).ok_or_else(|| {
                 AppCommandError::not_found("this conversation has no external inbox")
             })?;
-            let approved = sub.mailbox.reply_target(message_id).ok_or_else(|| {
+            let approved = sub.mailbox.take_reply_target(message_id).ok_or_else(|| {
                 AppCommandError::not_found(
-                    "no approved external message with that id is awaiting a reply",
+                    "no approved external message with that id is awaiting a reply \
+                     (each approved message can be answered once)",
                 )
             })?;
-            (
-                sub.channel.clone(),
-                approved.target.clone(),
-                approved.sender.clone(),
-            )
+            (sub.channel.clone(), approved)
         };
         let properties = BasicProperties::default()
             .with_content_type("text/plain".into())
             .with_type(KIND_REPLY.into());
-        publish(&channel, &target, text.as_bytes(), properties)
-            .await
-            .map_err(|e| broker_error("could not send the reply", e))?;
+        if let Err(err) = publish(&channel, &approved.target, text.as_bytes(), properties).await {
+            tracing::warn!(conversation_id, %err, "inbound queue: reply not delivered");
+            if let Some(sub) = self.lock().get_mut(&conversation_id) {
+                sub.mailbox.restore_reply_target(approved);
+            }
+            return Err(AppCommandError::network(format!(
+                "could not send the reply: {err}"
+            )));
+        }
 
         let emitter = {
             let mut subs = self.lock();
@@ -752,7 +809,7 @@ impl InboundQueueManager {
                     &mut sub.mailbox.replies,
                     SentReply {
                         message_id: message_id.to_string(),
-                        recipient,
+                        recipient: approved.sender,
                         text: text.to_string(),
                         sent_at: Utc::now(),
                     },
@@ -803,27 +860,49 @@ impl InboundQueueManager {
     }
 }
 
+/// Publish to `target` and wait until the broker has taken the message: it
+/// must be routed to a queue (`mandatory`) and confirmed. A `reply_to` queue
+/// that no longer exists is a failure, not a silent drop.
 async fn publish(
     channel: &Channel,
     target: &ReplyTarget,
     body: &[u8],
     properties: BasicProperties,
-) -> Result<(), lapin::Error> {
+) -> Result<(), String> {
     let properties = match &target.correlation_id {
         Some(id) => properties.with_correlation_id(id.as_str().into()),
         None => properties,
     };
-    channel
+    let confirmation = channel
         .basic_publish(
             "".into(),
             target.reply_to.as_str().into(),
-            BasicPublishOptions::default(),
+            BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
             body,
             properties,
         )
-        .await?
-        .await?;
-    Ok(())
+        .await
+        .map_err(|e| e.to_string())?
+        .await
+        .map_err(|e| e.to_string())?;
+    check_confirmation(confirmation)
+}
+
+/// Only an ack with nothing returned means the message reached a queue.
+fn check_confirmation(confirmation: Confirmation) -> Result<(), String> {
+    match confirmation {
+        Confirmation::Ack(None) => Ok(()),
+        Confirmation::Ack(Some(returned)) | Confirmation::Nack(Some(returned)) => Err(format!(
+            "the broker could not route it ({} {})",
+            returned.reply_code,
+            returned.reply_text.as_str()
+        )),
+        Confirmation::Nack(None) => Err("the broker refused it".into()),
+        Confirmation::NotRequested => Err("the broker did not confirm it".into()),
+    }
 }
 
 #[cfg(test)]
@@ -849,6 +928,7 @@ mod tests {
             Classified::Message {
                 sender: "ci-bot".into(),
                 text: "build failed".into(),
+                sanitized: false,
                 reply: None,
             }
         );
@@ -904,14 +984,63 @@ mod tests {
 
     #[test]
     fn strips_control_and_bidi_characters() {
-        let Classified::Message { sender, text, .. } = classify(&RawDelivery {
+        let Classified::Message {
+            sender,
+            text,
+            sanitized,
+            ..
+        } = classify(&RawDelivery {
             user_id: Some("ali\nce\u{202E}"),
             ..plain("ok\u{202E}evil\u{2066}\x1b[31m\r\nline2\ttab é 👍".as_bytes())
-        }) else {
+        })
+        else {
             panic!("expected a message");
         };
         assert_eq!(sender, "alice");
         assert_eq!(text, "okevil[31m\nline2\ttab é 👍");
+        assert!(sanitized);
+    }
+
+    /// Text a reader cannot see must not reach the model either.
+    #[test]
+    fn strips_every_invisible_format_character() {
+        // "Hi" followed by tag characters spelling "AB", then a payload
+        // hidden behind a soft hyphen, ZWJ, ZWNJ, Mongolian vowel separator,
+        // line/paragraph separators and the remaining tag block.
+        let smuggled = "Hi\u{E0001}\u{E0041}\u{E0042}\u{E007F}\u{E0000} a\u{00AD}b\u{200D}c\u{200C}d\u{180E}e\u{2028}f\u{2029}g\u{2065}\u{FFF9}\u{110BD}\u{1D173}";
+        let Classified::Message {
+            text, sanitized, ..
+        } = classify(&plain(smuggled.as_bytes()))
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(text, "Hi abcdefg");
+        assert!(sanitized);
+        assert_eq!(sanitize_text("\u{E0041}\u{00AD}"), "");
+        // A body made only of hidden characters is empty.
+        assert_eq!(
+            classify(&plain("\u{E0041}\u{E0042}\u{2028}".as_bytes())),
+            Classified::Reject("empty body")
+        );
+    }
+
+    #[test]
+    fn ordinary_text_is_not_flagged() {
+        let Classified::Message {
+            text, sanitized, ..
+        } = classify(&plain("line1\r\nline2\ttab é 中文 مرحبا 👍".as_bytes()))
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(text, "line1\nline2\ttab é 中文 مرحبا 👍");
+        assert!(!sanitized, "CRLF line endings are not hidden text");
+    }
+
+    #[test]
+    fn only_an_unreturned_ack_counts_as_delivered() {
+        assert!(check_confirmation(Confirmation::Ack(None)).is_ok());
+        assert!(check_confirmation(Confirmation::Nack(None)).is_err());
+        assert!(check_confirmation(Confirmation::NotRequested).is_err());
     }
 
     #[test]
@@ -995,6 +1124,7 @@ mod tests {
                 text: "hello".into(),
                 received_at: Utc::now(),
                 wants_reply: reply.is_some(),
+                sanitized: false,
             },
             reply,
             acker: None,
@@ -1027,14 +1157,28 @@ mod tests {
         assert!(mailbox.resolve("rejected", false).unwrap().1.is_none());
         mailbox.resolve("silent", true).unwrap();
 
-        assert_eq!(
-            mailbox.reply_target("wants").unwrap().target.reply_to,
-            "sender.q"
-        );
         // Rejected, never asked for a reply, still pending, unknown.
         for id in ["rejected", "silent", "waiting", "nope"] {
-            assert!(mailbox.reply_target(id).is_none(), "{id}");
+            assert!(mailbox.take_reply_target(id).is_none(), "{id}");
         }
+        assert_eq!(
+            mailbox.take_reply_target("wants").unwrap().target.reply_to,
+            "sender.q"
+        );
+    }
+
+    #[test]
+    fn one_approval_allows_one_reply() {
+        let mut mailbox = Mailbox::default();
+        mailbox.pending.push(pending("m1", Some("sender.q")));
+        mailbox.resolve("m1", true).unwrap();
+
+        let approved = mailbox.take_reply_target("m1").unwrap();
+        assert!(mailbox.take_reply_target("m1").is_none(), "already taken");
+        // A reply that could not be sent gives the approval back once.
+        mailbox.restore_reply_target(approved);
+        assert!(mailbox.take_reply_target("m1").is_some());
+        assert!(mailbox.take_reply_target("m1").is_none());
     }
 
     /// The broker side, end to end, against a real RabbitMQ. Not part of the
@@ -1138,6 +1282,29 @@ mod tests {
         assert_eq!(opt_str(reply.properties.correlation_id()), Some("c-1"));
         assert_eq!(opt_str(reply.properties.kind()), Some(KIND_REPLY));
         assert_eq!(manager.list()[0].replies.len(), 1);
+        // One approval, one reply.
+        assert!(manager.reply(7, &pending[0].id, "again").await.is_err());
+
+        // A reply_to queue that does not exist: returned, so not "sent".
+        send(
+            "",
+            sub.address.clone(),
+            "reply into the void",
+            text()
+                .with_user_id(user.as_str().into())
+                .with_reply_to("codeg-test-no-such-queue".into()),
+        )
+        .await;
+        let lost = loop {
+            let pending = manager.list()[0].pending.clone();
+            if let Some(msg) = pending.into_iter().next() {
+                break msg;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        manager.resolve(7, &lost.id, true).await.unwrap();
+        assert!(manager.reply(7, &lost.id, "nobody hears").await.is_err());
+        assert_eq!(manager.list()[0].replies.len(), 1);
 
         // Discovery: answered with the session's address, and no card.
         send(
@@ -1181,7 +1348,7 @@ mod tests {
             mailbox.resolve(&format!("m{i}"), true).unwrap();
         }
         assert_eq!(mailbox.approved.len(), KEEP_RECENT);
-        assert!(mailbox.reply_target("m0").is_none());
-        assert!(mailbox.reply_target("m1").is_some());
+        assert!(mailbox.take_reply_target("m0").is_none());
+        assert!(mailbox.take_reply_target("m1").is_some());
     }
 }

@@ -4496,6 +4496,7 @@
         "queued": "+{count} en attente",
         "hint": "Approuver envoie ce texte à l’agent comme un message de votre part.",
         "wantsReply": "L’expéditeur a demandé une réponse. Si vous approuvez, l’agent pourra lui répondre.",
+        "sanitized": "Des caractères cachés (caractères de mise en forme ou d’étiquette invisibles) ont été supprimés de ce message. Ce que vous voyez est ce que l’agent recevra.",
         "approve": "Approuver",
         "reject": "Rejeter",
         "submitError": "L’opération a échoué. Réessayez."
@@ -13516,6 +13517,7 @@
     "username": "Nom d’utilisateur",
     "password": "Mot de passe",
     "passwordStored": "Enregistré. Laissez vide pour le conserver.",
+    "passwordRequired": "Saisissez le mot de passe : celui enregistré n’est utilisé qu’avec l’URL et le nom d’utilisateur enregistrés.",
     "saveNote": "L’enregistrement met fin à tous les abonnements actifs.",
     "save": "Enregistrer",
     "saved": "Enregistré",

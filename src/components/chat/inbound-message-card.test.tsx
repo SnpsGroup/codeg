@@ -12,6 +12,7 @@ const message: InboundMessage = {
   text: "<img src=x onerror=alert(1)> see [docs](codeg://session/1)\n# not a heading",
   received_at: "2026-12-01T12:00:00Z",
   wants_reply: false,
+  sanitized: false,
 }
 
 function renderCard(
@@ -77,5 +78,13 @@ describe("InboundMessageCard", () => {
     renderCard(vi.fn(), { wants_reply: true }, 2)
     expect(screen.getByText(/the agent will be able to reply/)).toBeTruthy()
     expect(screen.getByText("+2 more")).toBeTruthy()
+  })
+
+  it("says so when hidden characters were removed", () => {
+    const { unmount } = renderCard(vi.fn())
+    expect(screen.queryByText(/Hidden characters/)).toBeNull()
+    unmount()
+    renderCard(vi.fn(), { sanitized: true })
+    expect(screen.getByText(/Hidden characters/)).toBeTruthy()
   })
 })

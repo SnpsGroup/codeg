@@ -9263,6 +9263,8 @@ export interface InboundMessage {
   text: string
   received_at: string
   wants_reply: boolean
+  /** Hidden characters were removed from `text` before it reached us. */
+  sanitized: boolean
 }
 
 /** A reply the agent sent back to the sender of an approved message. */

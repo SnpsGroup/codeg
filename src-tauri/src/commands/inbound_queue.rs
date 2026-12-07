@@ -46,10 +46,26 @@ pub async fn apply_persisted_inbound_queue_config(conn: &DatabaseConnection) {
     crate::inbound_queue::set_enabled(load_inbound_queue_settings(conn).await.enabled);
 }
 
-/// The stored password, unless the caller supplied a new one.
-fn resolve_password(supplied: Option<String>) -> Result<String, AppCommandError> {
+/// Whether `requested` names the broker and user the stored password was saved
+/// for. The stored password is never sent anywhere else.
+fn same_broker(persisted: &InboundQueueSettings, requested: &InboundQueueSettings) -> bool {
+    persisted.url.trim() == requested.url.trim()
+        && persisted.username.trim() == requested.username.trim()
+}
+
+/// The password the caller supplied, else the stored one — but the stored one
+/// only when `stored_allowed` (see [`same_broker`]).
+fn resolve_password(
+    supplied: Option<String>,
+    stored_allowed: bool,
+) -> Result<String, AppCommandError> {
     if let Some(password) = supplied.filter(|p| !p.is_empty()) {
         return Ok(password);
+    }
+    if !stored_allowed {
+        return Err(AppCommandError::invalid_input(
+            "enter the broker password: the stored one is only used with the saved URL and username",
+        ));
     }
     keyring_store::get_secret(PASSWORD_SECRET)
         .map_err(AppCommandError::configuration_invalid)?
@@ -71,8 +87,14 @@ pub async fn set_inbound_queue_settings_core(
         build_broker_uri(&desired.url, &desired.username, "")
             .map_err(AppCommandError::invalid_input)?;
     }
+    let persisted = load_inbound_queue_settings(conn).await;
     if let Some(password) = password.filter(|p| !p.is_empty()) {
         keyring_store::set_secret(PASSWORD_SECRET, &password)
+            .map_err(AppCommandError::configuration_invalid)?;
+    } else if persisted.has_password && !same_broker(&persisted, &desired) {
+        // The stored password belongs to the broker and user it was saved
+        // with; it must not follow a new URL or username.
+        keyring_store::delete_secret(PASSWORD_SECRET)
             .map_err(AppCommandError::configuration_invalid)?;
     }
     desired.has_password = false;
@@ -94,15 +116,14 @@ pub async fn set_inbound_queue_settings_core(
 }
 
 pub async fn test_inbound_queue_connection_core(
+    conn: &DatabaseConnection,
     settings: InboundQueueSettings,
     password: Option<String>,
 ) -> Result<(), AppCommandError> {
-    let uri = build_broker_uri(
-        &settings.url,
-        settings.username.trim(),
-        &resolve_password(password)?,
-    )
-    .map_err(AppCommandError::invalid_input)?;
+    let persisted = load_inbound_queue_settings(conn).await;
+    let password = resolve_password(password, same_broker(&persisted, &settings))?;
+    let uri = build_broker_uri(&settings.url, settings.username.trim(), &password)
+        .map_err(AppCommandError::invalid_input)?;
     crate::inbound_queue::test_connection(&uri).await
 }
 
@@ -131,7 +152,8 @@ pub async fn inbound_queue_subscribe_core(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
-    let uri = build_broker_uri(&settings.url, &settings.username, &resolve_password(None)?)
+    let password = resolve_password(None, true)?;
+    let uri = build_broker_uri(&settings.url, &settings.username, &password)
         .map_err(AppCommandError::configuration_invalid)?;
     manager()
         .subscribe(
@@ -174,10 +196,11 @@ pub async fn set_inbound_queue_settings(
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn test_inbound_queue_connection(
+    db: tauri::State<'_, crate::db::AppDatabase>,
     settings: InboundQueueSettings,
     password: Option<String>,
 ) -> Result<(), AppCommandError> {
-    test_inbound_queue_connection_core(settings, password).await
+    test_inbound_queue_connection_core(&db.conn, settings, password).await
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -254,6 +277,60 @@ mod tests {
         .await
         .is_err());
         assert!(!load_inbound_queue_settings(&db.conn).await.enabled);
+    }
+
+    fn broker(url: &str, username: &str) -> InboundQueueSettings {
+        InboundQueueSettings {
+            enabled: true,
+            url: url.into(),
+            username: username.into(),
+            has_password: false,
+        }
+    }
+
+    #[test]
+    fn the_stored_password_is_bound_to_the_saved_broker_and_user() {
+        let saved = broker("amqps://mq.example.com:5671/prod", "codeg");
+        assert!(same_broker(
+            &saved,
+            &broker(" amqps://mq.example.com:5671/prod ", " codeg ")
+        ));
+        for other in [
+            broker("amqps://attacker.example:5671", "codeg"),
+            broker("amqps://mq.example.com:5671/other", "codeg"),
+            broker("amqps://mq.example.com:5671/prod", "admin"),
+        ] {
+            assert!(!same_broker(&saved, &other), "{other:?}");
+        }
+        // A supplied password is always usable; the stored one is refused
+        // before the secret store is even read.
+        assert_eq!(resolve_password(Some("pw".into()), false).unwrap(), "pw");
+        let err = resolve_password(None, false).unwrap_err();
+        assert!(err.to_string().contains("enter the broker password"), "{err}");
+    }
+
+    /// Testing against another URL or user never borrows the stored password.
+    #[tokio::test]
+    async fn testing_another_broker_requires_the_password() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let saved = broker("amqps://mq.example.com:5671/prod", "codeg");
+        app_metadata_service::upsert_value(
+            &db.conn,
+            KEY_INBOUND_QUEUE_SETTINGS,
+            &serde_json::to_string(&saved).unwrap(),
+        )
+        .await
+        .unwrap();
+        for (other, password) in [
+            (broker("amqps://attacker.example:5671", "codeg"), None),
+            (broker("amqps://attacker.example:5671", "codeg"), Some(String::new())),
+            (broker("amqps://mq.example.com:5671/prod", "x"), None),
+        ] {
+            let err = test_inbound_queue_connection_core(&db.conn, other, password)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("enter the broker password"), "{err}");
+        }
     }
 
     #[tokio::test]

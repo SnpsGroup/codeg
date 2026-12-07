@@ -1,0 +1,100 @@
+name: macOS lto off vs default (temporary)
+
+# Throwaway branch only. On one macos-latest machine, two cold desktop
+# release builds of the same commit: `lto = "off"` (Cargo.toml) and Cargo's
+# default (crate-local ThinLTO, via --config). Each in its own target dir;
+# the two jobs run them in opposite order. A memory/swap sampler runs
+# throughout, and /usr/bin/time -l records each build's peak RSS.
+
+on:
+  push:
+    branches: [t641-lto-probe]
+    paths: [.github/workflows/macos-lto-probe.yml]
+
+jobs:
+  probe:
+    name: macOS — ${{ matrix.first }} then ${{ matrix.second }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - first: off
+            second: default
+          - first: default
+            second: off
+    runs-on: macos-latest
+    timeout-minutes: 240
+    env:
+      BUILD: cargo build --release --target aarch64-apple-darwin -p codeg --features tauri/custom-protocol --timings
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          python3 -c "import time;t=time.time();s=sum(i*i for i in range(10_000_000));print('cpu probe: python 10M %.2fs'%(time.time()-t))"
+
+      - name: Sample memory and swap
+        shell: bash
+        run: |
+          nohup bash -c '
+            while true; do
+              echo "=== $(date -u +%H:%M:%S)"
+              sysctl vm.swapusage kern.memorystatus_level
+              vm_stat | grep -E "Pages (free|active|inactive|wired down|occupied by compressor|stored in compressor)|Swapins|Swapouts|Pageins|Pageouts"
+              ps -axo rss=,comm= | sort -rn | head -3 | awk "{printf \"%6.0f MB %s\n\", \$1/1024, \$2}"
+              sleep 15
+            done
+          ' > "$RUNNER_TEMP/mem-sampler.log" 2>&1 &
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Placeholder frontend
+        shell: bash
+        run: |
+          mkdir -p out
+          printf '<!doctype html><html><body></body></html>\n' > out/index.html
+
+      - name: Build 1 — lto ${{ matrix.first }}
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          variant=${{ matrix.first }}
+          extra=""; [ "$variant" = default ] && extra="--config profile.release.lto=false"
+          echo "start $variant $(date -u +%H:%M:%S)" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          s=$(date +%s)
+          CARGO_TARGET_DIR="target-$variant" /usr/bin/time -l $BUILD $extra 2> >(tee "$GITHUB_WORKSPACE/time-$variant.txt" >&2)
+          echo "end $variant $(date -u +%H:%M:%S) took $(( $(date +%s) - s ))s binary $(stat -f %z target-$variant/aarch64-apple-darwin/release/codeg)" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          grep -E 'maximum resident|page faults|page reclaims|swaps|real' "$GITHUB_WORKSPACE/time-$variant.txt" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          mkdir -p "$GITHUB_WORKSPACE/timings-$variant" && cp target-$variant/cargo-timings/cargo-timing-*.html "$GITHUB_WORKSPACE/timings-$variant/"
+
+      - name: Build 2 — lto ${{ matrix.second }}
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          variant=${{ matrix.second }}
+          extra=""; [ "$variant" = default ] && extra="--config profile.release.lto=false"
+          echo "start $variant $(date -u +%H:%M:%S)" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          s=$(date +%s)
+          CARGO_TARGET_DIR="target-$variant" /usr/bin/time -l $BUILD $extra 2> >(tee "$GITHUB_WORKSPACE/time-$variant.txt" >&2)
+          echo "end $variant $(date -u +%H:%M:%S) took $(( $(date +%s) - s ))s binary $(stat -f %z target-$variant/aarch64-apple-darwin/release/codeg)" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          grep -E 'maximum resident|page faults|page reclaims|swaps|real' "$GITHUB_WORKSPACE/time-$variant.txt" | tee -a "$GITHUB_WORKSPACE/phases.txt"
+          mkdir -p "$GITHUB_WORKSPACE/timings-$variant" && cp target-$variant/cargo-timings/cargo-timing-*.html "$GITHUB_WORKSPACE/timings-$variant/"
+
+      - name: Summary
+        if: always()
+        run: cat "$GITHUB_WORKSPACE/phases.txt" 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-lto-${{ matrix.first }}-then-${{ matrix.second }}
+          path: |
+            ${{ github.workspace }}/phases.txt
+            ${{ github.workspace }}/timings-*/
+            ${{ runner.temp }}/mem-sampler.log
+          if-no-files-found: ignore

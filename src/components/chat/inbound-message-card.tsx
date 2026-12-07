@@ -36,7 +36,9 @@ export function InboundMessageCard({
   onResolve,
 }: InboundMessageCardProps) {
   const t = useTranslations("Folder.chat.inboundMessage")
-  const [submitting, setSubmitting] = useState<"approve" | "reject" | null>(null)
+  const [submitting, setSubmitting] = useState<"approve" | "reject" | null>(
+    null
+  )
   const [error, setError] = useState(false)
   const inFlight = useRef(false)
 

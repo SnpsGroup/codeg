@@ -39,7 +39,9 @@ export const useInboundQueueStore = create<InboundQueueState>()((set) => ({
       // A slower, older read must not overwrite a newer one.
       if (seq !== refreshSeq) return
       set({
-        byConversation: new Map(subscriptions.map((s) => [s.conversation_id, s])),
+        byConversation: new Map(
+          subscriptions.map((s) => [s.conversation_id, s])
+        ),
         enabled: settings.enabled,
       })
     } catch (err) {

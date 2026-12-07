@@ -118,7 +118,11 @@ export function InboundQueueSettings() {
         <p className="text-xs text-muted-foreground">{t("saveNote")}</p>
 
         <div className="flex items-center gap-2">
-          <Button size="sm" disabled={busy !== null} onClick={() => void save()}>
+          <Button
+            size="sm"
+            disabled={busy !== null}
+            onClick={() => void save()}
+          >
             {busy === "save" && <Loader2 className="size-3.5 animate-spin" />}
             {t("save")}
           </Button>

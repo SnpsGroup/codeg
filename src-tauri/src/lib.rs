@@ -193,8 +193,15 @@ mod tauri_app {
             tauri::async_runtime::block_on(cm.disconnect_all());
         }
         // Delete the session queues now rather than leave it to the broker
-        // noticing the dropped connection.
-        tauri::async_runtime::block_on(crate::inbound_queue::manager().shutdown());
+        // noticing the dropped connection — but never hold up quitting for it:
+        // the queues are exclusive, so the broker removes them regardless.
+        tauri::async_runtime::block_on(async {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::inbound_queue::manager().shutdown(),
+            )
+            .await;
+        });
     }
 
     /// `--open` on the desktop: the conversation opens in THIS process, by the

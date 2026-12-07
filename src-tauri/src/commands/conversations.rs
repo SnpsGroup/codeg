@@ -3063,10 +3063,9 @@ pub async fn update_conversation_status_core(
         .await
         .map_err(AppCommandError::from)?;
     if closes {
-        // The session is over: its external inbox (and queue) goes with it.
-        crate::inbound_queue::manager()
-            .unsubscribe(conversation_id)
-            .await;
+        // The session is over: its external inbox (and queue) goes with it,
+        // without making the close wait on the broker.
+        crate::inbound_queue::manager().unsubscribe_in_background(conversation_id);
     }
     Ok(())
 }
@@ -3218,9 +3217,8 @@ pub async fn delete_conversation_with_cleanup_core(
     // that still has work in flight, so without this a background task or a
     // Remote Control session would run on for a conversation nobody can open.
     manager.disconnect_by_conversation_id(conversation_id).await;
-    crate::inbound_queue::manager()
-        .unsubscribe(conversation_id)
-        .await;
+    // The external inbox is ended by `conversation_service::soft_delete`
+    // itself, for every delete path.
     emit_conversation_deleted(emitter, conversation_id);
     // A removed delegation child drops its parent's child_count (→ 0 hides the
     // chevron). Re-emit the parent from the authoritative aggregate so every
@@ -4837,6 +4835,35 @@ mod tests {
         );
         assert!(manager.get_state("another-conversation").await.is_some());
         assert!(manager.get_state("unbound").await.is_some());
+    }
+
+    /// Completing or cancelling a conversation ends its inbound queue, but
+    /// never waits on a broker that is stuck.
+    #[tokio::test]
+    async fn closing_a_conversation_does_not_wait_on_the_inbound_queue_broker() {
+        let db = fresh_in_memory_db().await;
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let res =
+            create_chat_conversation_core(&db.conn, data_dir.path(), AgentType::Codex, None, None)
+                .await
+                .expect("create");
+        crate::inbound_queue::take_scheduled_for_test();
+        let stalled = crate::inbound_queue::manager().stall_for_test().await;
+        for status in ["in_progress", "completed", "cancelled"] {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                update_conversation_status_core(&db.conn, res.conversation_id, status.into()),
+            )
+            .await
+            .expect("closing must not wait on the broker")
+            .expect("status");
+        }
+        drop(stalled);
+        assert_eq!(
+            crate::inbound_queue::take_scheduled_for_test(),
+            vec![res.conversation_id, res.conversation_id],
+            "only the closing statuses end the inbox"
+        );
     }
 
     #[tokio::test]

@@ -8344,6 +8344,10 @@ pub struct DelegationInjection {
     /// impl, like the browser's — see
     /// [`crate::acp::computer_tools::ComputerToolsRuntimeConfig`].
     pub computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig,
+    /// "Is the inbound message queue enabled?" — read at injection time to
+    /// decide whether `--features` lists `external_reply`. In production the
+    /// flag the inbound-queue settings write ([`crate::inbound_queue::enabled_flag`]).
+    pub external_reply: Arc<std::sync::atomic::AtomicBool>,
     /// Question registry handle for the teardown cascade. The `run_connection`
     /// cleanup guard calls `cancel_questions_by_parent` through this so a pending
     /// `ask_user_question` is reclaimed synchronously on disconnect, mirroring
@@ -8677,7 +8681,10 @@ where
         computer_clipboard: injection.computer.is_served()
             && injection.computer.is_clipboard_enabled().await,
         // The personal agent's conversations are not ones a person subscribes.
-        external_reply: crate::inbound_queue::is_enabled() && !groups.personal_agent,
+        external_reply: injection
+            .external_reply
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !groups.personal_agent,
     };
     // `None` (no feature enabled) short-circuits BEFORE the binary lookup, the
     // token registration and the server append: there is no companion to launch,
@@ -49554,6 +49561,7 @@ mod tests {
             authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new(),
             browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig::new(),
             computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig::new(),
+            external_reply: Arc::default(),
             questions: Arc::new(TestNoQuestions)
                 as Arc<dyn crate::acp::question::SessionQuestionAccess>,
             plan_approvals: Arc::new(TestNoPlanApprovals)
@@ -49702,6 +49710,64 @@ mod tests {
         for withheld in ["delegation", "automations", "taskboard", "feedback"] {
             assert!(!groups.contains(&withheld), "{withheld} leaked: {features}");
         }
+    }
+
+    /// `reply_external_message` follows the injection's inbound-queue flag,
+    /// and is never offered to the personal agent.
+    #[tokio::test]
+    async fn external_reply_follows_the_injection_flag() {
+        async fn features_for(
+            injection: &DelegationInjection,
+            groups: LaunchGroups,
+        ) -> Option<String> {
+            let mut servers: Vec<McpServer> = Vec::new();
+            inject_codeg_mcp_with_binary_locator(
+                &mut servers,
+                injection,
+                "conn",
+                std::path::Path::new("/tmp"),
+                groups,
+                HostToolsPolicy::Default,
+                || Some(PathBuf::from("/opt/codeg/codeg-mcp")),
+            )
+            .await?;
+            let McpServer::Stdio(server) = &servers[0] else {
+                panic!("a stdio server: {servers:?}");
+            };
+            server
+                .args
+                .iter()
+                .skip_while(|a| a.as_str() != "--features")
+                .nth(1)
+                .cloned()
+        }
+        let injection = test_delegation_injection(
+            Arc::new(TestAllAgentsAvailable) as Arc<dyn AgentAvailabilityLookup>
+        );
+        assert_eq!(
+            features_for(&injection, LaunchGroups::default()).await,
+            None
+        );
+
+        injection
+            .external_reply
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            features_for(&injection, LaunchGroups::default())
+                .await
+                .as_deref(),
+            Some("external_reply")
+        );
+        let personal = features_for(
+            &injection,
+            LaunchGroups {
+                personal_agent: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the personal agent's own group");
+        assert!(!personal.contains("external_reply"), "{personal}");
     }
 
     // ─── delegate_target_args: enable-toggle filtering ──────────

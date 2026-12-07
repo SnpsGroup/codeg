@@ -1552,6 +1552,9 @@ pub async fn soft_delete(conn: &DatabaseConnection, conversation_id: i32) -> Res
     let mut active: conversation::ActiveModel = conv.into();
     active.deleted_at = Set(Some(Utc::now()));
     active.update(conn).await?;
+    // A deleted conversation keeps no external inbox. Every delete path comes
+    // through here; the broker is never awaited.
+    crate::inbound_queue::manager().unsubscribe_in_background(conversation_id);
     Ok(())
 }
 
@@ -2781,6 +2784,32 @@ mod tests {
             !seed_model_if_empty(&db.conn, conv.id, "   ")
                 .await
                 .expect("blank seed")
+        );
+    }
+
+    /// Every delete path (the delete command, canvas, the connection manager)
+    /// funnels through `soft_delete`, which ends the conversation's external
+    /// inbox — without waiting on a broker that is stuck.
+    #[tokio::test]
+    async fn soft_delete_ends_the_inbound_queue_without_waiting() {
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-soft-delete-inbound").await;
+        let conv = create(&db.conn, folder, AgentType::Codex, None, None)
+            .await
+            .expect("create");
+        crate::inbound_queue::take_scheduled_for_test();
+        let stalled = crate::inbound_queue::manager().stall_for_test().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            soft_delete(&db.conn, conv.id),
+        )
+        .await
+        .expect("soft_delete must not wait on the broker")
+        .expect("delete");
+        drop(stalled);
+        assert_eq!(
+            crate::inbound_queue::take_scheduled_for_test(),
+            vec![conv.id]
         );
     }
 

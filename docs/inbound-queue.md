@@ -24,6 +24,12 @@ when the broker settings are saved, and when codeg exits. It is declared
 `exclusive`, so the broker also deletes it if codeg dies. Subscriptions are not
 restored on restart.
 
+Deleting or closing a conversation never waits on the broker: the queue is
+removed in the background. Each broker call gives up after a few seconds, and
+codeg waits at most 2 seconds for the queues on exit; whatever is left then goes
+when the connection does. Saving a different broker URL or user makes the next
+subscription open a new connection.
+
 ## Sending a message
 
 Publish to the **default exchange** with the address as routing key:

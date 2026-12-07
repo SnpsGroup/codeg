@@ -18,7 +18,10 @@
 //! Nothing here is persisted: subscriptions end with the process.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
@@ -58,7 +61,10 @@ const QUEUE_MESSAGE_TTL_MS: i32 = 60 * 60 * 1000;
 /// Approved messages that can still be replied to, and sent replies kept for
 /// display, per subscription.
 const KEEP_RECENT: usize = 20;
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Every other broker call. lapin has no deadlines of its own: a broker that
+/// accepted the connection and then stalls would hold the caller forever.
+const BROKER_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ── Pure, broker-independent core ───────────────────────────────────────────
 
@@ -398,8 +404,10 @@ struct Subscription {
 
 #[derive(Default)]
 struct Inner {
-    /// Held for the whole of subscribe/unsubscribe, so those never interleave.
-    connection: tokio::sync::Mutex<Option<Connection>>,
+    /// The live connection and the URI (broker and credentials) it was opened
+    /// with. Held for the whole of subscribe/unsubscribe, so those never
+    /// interleave; every await under it is bounded.
+    connection: tokio::sync::Mutex<Option<(String, Connection)>>,
     /// Never held across an await.
     subscriptions: Mutex<HashMap<i32, Subscription>>,
 }
@@ -419,20 +427,40 @@ pub fn manager() -> &'static InboundQueueManager {
     MANAGER.get_or_init(InboundQueueManager::new)
 }
 
-static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the feature is switched on in settings. Read at agent launch to
-/// decide whether the `reply_external_message` tool is offered.
-pub fn is_enabled() -> bool {
-    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+/// Whether the feature is switched on in settings. The agent launch path holds
+/// a clone (`DelegationInjection::external_reply`) and reads it to decide
+/// whether the `reply_external_message` tool is offered.
+pub fn enabled_flag() -> Arc<AtomicBool> {
+    static ENABLED: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(Arc::default).clone()
 }
 
 pub fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    enabled_flag().store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn broker_error(context: &str, err: lapin::Error) -> AppCommandError {
-    AppCommandError::network(format!("{context}: {err}"))
+/// Run one broker call, giving up after `limit`.
+async fn bounded<T, E: std::fmt::Display>(
+    limit: Duration,
+    context: &str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, AppCommandError> {
+    match tokio::time::timeout(limit, call).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(AppCommandError::network(format!("{context}: {err}"))),
+        Err(_) => Err(AppCommandError::network(format!(
+            "{context}: the broker did not answer within {} s",
+            limit.as_secs_f32()
+        ))),
+    }
+}
+
+/// [`bounded`] with the default limit.
+async fn broker<T, E: std::fmt::Display>(
+    context: &str,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, AppCommandError> {
+    bounded(BROKER_TIMEOUT, context, call).await
 }
 
 async fn connect(uri: &str) -> Result<Connection, AppCommandError> {
@@ -442,20 +470,139 @@ async fn connect(uri: &str) -> Result<Connection, AppCommandError> {
     let properties = ConnectionProperties::default()
         .enable_auto_recover()
         .with_connection_name("codeg".into());
-    match tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect(uri, properties)).await {
-        Ok(Ok(connection)) => Ok(connection),
-        Ok(Err(err)) => Err(broker_error("could not connect to the broker", err)),
-        Err(_) => Err(AppCommandError::network(
-            "timed out connecting to the broker",
-        )),
-    }
+    bounded(
+        CONNECT_TIMEOUT,
+        "could not connect to the broker",
+        Connection::connect(uri, properties),
+    )
+    .await
 }
 
 /// Open a connection and close it again — the settings page's "test" button.
 pub async fn test_connection(uri: &str) -> Result<(), AppCommandError> {
     let connection = connect(uri).await?;
-    let _ = connection.close(200, "OK".into()).await;
+    let _ = broker("close", connection.close(200, "OK".into())).await;
     Ok(())
+}
+
+/// Whether the current connection can carry a subscription for `uri`: it must
+/// be alive (or recovering) and opened with the same broker and credentials.
+fn reusable(current: Option<&(String, Connection)>, uri: &str) -> bool {
+    current.is_some_and(|(current_uri, c)| {
+        current_uri == uri && (c.status().connected() || c.status().reconnecting())
+    })
+}
+
+/// Open a channel on `conn` and set up `address` on it: the queue, the
+/// discovery binding when `discovery_exchange` is given, and the consumer.
+/// On failure nothing is left behind: the channel is closed and the queue
+/// deleted, best effort.
+async fn open_queue(
+    conn: &Connection,
+    address: &str,
+    discovery_exchange: Option<&str>,
+) -> Result<(Channel, lapin::Consumer), AppCommandError> {
+    let channel = broker("could not open a channel", conn.create_channel()).await?;
+    match declare_and_consume(&channel, address, discovery_exchange).await {
+        Ok(consumer) => Ok((channel, consumer)),
+        Err(err) => {
+            let _ = broker("close", channel.close(200, "OK".into())).await;
+            // The failed call may have closed the channel already (a channel
+            // error does), so the queue is deleted on a fresh one. Exclusive
+            // queues belong to the connection, not the channel.
+            if let Ok(cleanup) = broker("open", conn.create_channel()).await {
+                let _ = broker(
+                    "delete",
+                    cleanup.queue_delete(address.into(), QueueDeleteOptions::default()),
+                )
+                .await;
+                let _ = broker("close", cleanup.close(200, "OK".into())).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn declare_and_consume(
+    channel: &Channel,
+    address: &str,
+    discovery_exchange: Option<&str>,
+) -> Result<lapin::Consumer, AppCommandError> {
+    broker(
+        "could not set prefetch",
+        channel.basic_qos(PREFETCH, BasicQosOptions::default()),
+    )
+    .await?;
+    // Replies go out on this channel; confirms are how we learn that the
+    // broker took one (lapin re-enables them after a recovery).
+    broker(
+        "could not enable publisher confirms",
+        channel.confirm_select(ConfirmSelectOptions::default()),
+    )
+    .await?;
+
+    let mut args = FieldTable::default();
+    args.insert("x-max-length".into(), AMQPValue::LongInt(QUEUE_MAX_LENGTH));
+    args.insert(
+        "x-overflow".into(),
+        AMQPValue::LongString("reject-publish".into()),
+    );
+    args.insert(
+        "x-message-ttl".into(),
+        AMQPValue::LongInt(QUEUE_MESSAGE_TTL_MS),
+    );
+    broker(
+        "could not declare the queue",
+        channel.queue_declare(
+            address.into(),
+            QueueDeclareOptions {
+                exclusive: true,
+                auto_delete: true,
+                ..Default::default()
+            },
+            args,
+        ),
+    )
+    .await?;
+    if let Some(exchange) = discovery_exchange {
+        broker(
+            "could not declare the discovery exchange",
+            channel.exchange_declare(
+                exchange.into(),
+                ExchangeKind::Fanout,
+                ExchangeDeclareOptions {
+                    durable: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            ),
+        )
+        .await?;
+        broker(
+            "could not bind to the discovery exchange",
+            channel.queue_bind(
+                address.into(),
+                exchange.into(),
+                "".into(),
+                QueueBindOptions::default(),
+                FieldTable::default(),
+            ),
+        )
+        .await?;
+    }
+    broker(
+        "could not start consuming",
+        channel.basic_consume(
+            address.into(),
+            "".into(),
+            BasicConsumeOptions {
+                exclusive: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        ),
+    )
+    .await
 }
 
 fn opt_str(value: &Option<lapin::types::ShortString>) -> Option<&str> {
@@ -512,88 +659,20 @@ impl InboundQueueManager {
         if let Some(sub) = self.lock().get(&conversation_id) {
             return Ok(Self::view(conversation_id, sub));
         }
-        let usable = connection
-            .as_ref()
-            .is_some_and(|c| c.status().connected() || c.status().reconnecting());
-        if !usable {
-            *connection = Some(connect(broker_uri).await?);
+        if !reusable(connection.as_ref(), broker_uri) {
+            // A different broker or user (the settings changed since the
+            // connection was opened) gets a connection of its own. What still
+            // runs on the old one ends with it.
+            if let Some((_, old)) = connection.take() {
+                let _ = broker("close", old.close(200, "OK".into())).await;
+            }
+            *connection = Some((broker_uri.to_string(), connect(broker_uri).await?));
         }
-        let conn = connection.as_ref().expect("connection was just ensured");
+        let (_, conn) = connection.as_ref().expect("connection was just ensured");
 
         let address = new_address();
-        let channel = conn
-            .create_channel()
-            .await
-            .map_err(|e| broker_error("could not open a channel", e))?;
-        channel
-            .basic_qos(PREFETCH, BasicQosOptions::default())
-            .await
-            .map_err(|e| broker_error("could not set prefetch", e))?;
-        // Replies go out on this channel; confirms are how we learn that the
-        // broker took one (lapin re-enables them after a recovery).
-        channel
-            .confirm_select(ConfirmSelectOptions::default())
-            .await
-            .map_err(|e| broker_error("could not enable publisher confirms", e))?;
-
-        let mut args = FieldTable::default();
-        args.insert("x-max-length".into(), AMQPValue::LongInt(QUEUE_MAX_LENGTH));
-        args.insert(
-            "x-overflow".into(),
-            AMQPValue::LongString("reject-publish".into()),
-        );
-        args.insert(
-            "x-message-ttl".into(),
-            AMQPValue::LongInt(QUEUE_MESSAGE_TTL_MS),
-        );
-        channel
-            .queue_declare(
-                address.as_str().into(),
-                QueueDeclareOptions {
-                    exclusive: true,
-                    auto_delete: true,
-                    ..Default::default()
-                },
-                args,
-            )
-            .await
-            .map_err(|e| broker_error("could not declare the queue", e))?;
-        if discoverable {
-            channel
-                .exchange_declare(
-                    DISCOVERY_EXCHANGE.into(),
-                    ExchangeKind::Fanout,
-                    ExchangeDeclareOptions {
-                        durable: true,
-                        ..Default::default()
-                    },
-                    FieldTable::default(),
-                )
-                .await
-                .map_err(|e| broker_error("could not declare the discovery exchange", e))?;
-            channel
-                .queue_bind(
-                    address.as_str().into(),
-                    DISCOVERY_EXCHANGE.into(),
-                    "".into(),
-                    QueueBindOptions::default(),
-                    FieldTable::default(),
-                )
-                .await
-                .map_err(|e| broker_error("could not bind to the discovery exchange", e))?;
-        }
-        let consumer = channel
-            .basic_consume(
-                address.as_str().into(),
-                "".into(),
-                BasicConsumeOptions {
-                    exclusive: true,
-                    ..Default::default()
-                },
-                FieldTable::default(),
-            )
-            .await
-            .map_err(|e| broker_error("could not start consuming", e))?;
+        let (channel, consumer) =
+            open_queue(conn, &address, discoverable.then_some(DISCOVERY_EXCHANGE)).await?;
 
         let view = {
             let mut subs = self.lock();
@@ -659,16 +738,17 @@ impl InboundQueueManager {
             match classify(&raw) {
                 Classified::Reject(reason) => {
                     tracing::warn!(conversation_id, reason, "inbound queue: delivery rejected");
-                    let _ = delivery
-                        .acker
-                        .nack(BasicNackOptions {
+                    let _ = broker(
+                        "nack",
+                        delivery.acker.nack(BasicNackOptions {
                             requeue: false,
                             ..Default::default()
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                 }
                 Classified::Discover(target) => {
-                    let _ = delivery.acker.ack(BasicAckOptions::default()).await;
+                    let _ = broker("ack", delivery.acker.ack(BasicAckOptions::default())).await;
                     let body = serde_json::json!({
                         "address": address,
                         "title": info.title,
@@ -679,8 +759,7 @@ impl InboundQueueManager {
                     let properties = BasicProperties::default()
                         .with_content_type("application/json".into())
                         .with_type(KIND_DISCOVER_REPLY.into());
-                    if let Err(err) =
-                        publish(&channel, &target, body.as_bytes(), properties).await
+                    if let Err(err) = publish(&channel, &target, body.as_bytes(), properties).await
                     {
                         tracing::warn!(conversation_id, %err, "inbound queue: discovery reply failed");
                     }
@@ -757,7 +836,7 @@ impl InboundQueueManager {
         // Approved or rejected, the broker is done with it. A stale acker
         // (connection recovered since) means the queue it came from is gone.
         if let Some(acker) = pending.acker.filter(|a| a.usable()) {
-            let _ = acker.ack(BasicAckOptions::default()).await;
+            let _ = broker("ack", acker.ack(BasicAckOptions::default())).await;
         }
         self.notify(&emitter, conversation_id);
         Ok(prompt)
@@ -836,18 +915,56 @@ impl InboundQueueManager {
             if let Some(task) = &sub.consumer_task {
                 task.abort();
             }
-            let _ = sub
-                .channel
-                .queue_delete(sub.address.as_str().into(), QueueDeleteOptions::default())
-                .await;
-            let _ = sub.channel.close(200, "OK".into()).await;
+            // Best effort: the queue is exclusive, so the broker deletes it
+            // anyway once the connection goes.
+            let _ = broker(
+                "delete",
+                sub.channel
+                    .queue_delete(sub.address.as_str().into(), QueueDeleteOptions::default()),
+            )
+            .await;
+            let _ = broker("close", sub.channel.close(200, "OK".into())).await;
             self.notify(&sub.emitter, conversation_id);
         }
         if none_left {
-            if let Some(conn) = connection.take() {
-                let _ = conn.close(200, "OK".into()).await;
+            if let Some((_, conn)) = connection.take() {
+                let _ = broker("close", conn.close(200, "OK".into())).await;
             }
         }
+    }
+
+    /// [`unsubscribe`](Self::unsubscribe) without waiting for the broker, for
+    /// callers that must not stall on it (closing or deleting a conversation).
+    /// Returns at once, and spawns nothing, when the conversation is not
+    /// subscribed and no subscribe is in flight. Needs a Tokio runtime; without
+    /// one it does nothing (the exclusive queue still dies with the process).
+    pub fn unsubscribe_in_background(&self, conversation_id: i32) {
+        // A busy connection lock may be a subscribe of this very conversation
+        // still in flight; the spawned unsubscribe waits for it to finish.
+        let busy = self.inner.connection.try_lock().is_err();
+        if !busy && !self.is_subscribed(conversation_id) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                conversation_id,
+                "inbound queue: no runtime to unsubscribe on"
+            );
+            return;
+        };
+        #[cfg(test)]
+        SCHEDULED.with(|s| s.borrow_mut().push(conversation_id));
+        let manager = self.clone();
+        runtime.spawn(async move { manager.unsubscribe(conversation_id).await });
+    }
+
+    /// Hold the connection lock, as a subscribe talking to a stalled broker
+    /// does.
+    #[cfg(test)]
+    pub(crate) async fn stall_for_test(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<(String, Connection)>> {
+        self.inner.connection.lock().await
     }
 
     /// End every subscription — on graceful exit, and when the broker settings
@@ -858,6 +975,18 @@ impl InboundQueueManager {
             self.unsubscribe(id).await;
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Conversations [`InboundQueueManager::unsubscribe_in_background`]
+    /// scheduled an unsubscribe for on this thread.
+    static SCHEDULED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_scheduled_for_test() -> Vec<i32> {
+    SCHEDULED.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
 /// Publish to `target` and wait until the broker has taken the message: it
@@ -873,21 +1002,23 @@ async fn publish(
         Some(id) => properties.with_correlation_id(id.as_str().into()),
         None => properties,
     };
-    let confirmation = channel
-        .basic_publish(
-            "".into(),
-            target.reply_to.as_str().into(),
-            BasicPublishOptions {
-                mandatory: true,
-                ..Default::default()
-            },
-            body,
-            properties,
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .await
-        .map_err(|e| e.to_string())?;
+    let confirmation = broker("publish", async {
+        channel
+            .basic_publish(
+                "".into(),
+                target.reply_to.as_str().into(),
+                BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
+                body,
+                properties,
+            )
+            .await?
+            .await
+    })
+    .await
+    .map_err(|e| e.message)?;
     check_confirmation(confirmation)
 }
 
@@ -979,7 +1110,10 @@ mod tests {
         let big = vec![b'a'; MAX_BODY_BYTES + 1];
         assert_eq!(classify(&plain(&big)), Classified::Reject("body too large"));
         let fits = vec![b'a'; MAX_BODY_BYTES];
-        assert!(matches!(classify(&plain(&fits)), Classified::Message { .. }));
+        assert!(matches!(
+            classify(&plain(&fits)),
+            Classified::Message { .. }
+        ));
     }
 
     #[test]
@@ -1338,6 +1472,126 @@ mod tests {
             )
             .await;
         assert!(gone.is_err(), "the session queue must be gone");
+    }
+
+    /// A broker that never answers costs the caller the limit, not forever.
+    #[tokio::test]
+    async fn a_broker_call_that_never_answers_gives_up() {
+        let started = std::time::Instant::now();
+        let err = bounded(
+            Duration::from_millis(50),
+            "could not declare the queue",
+            std::future::pending::<Result<(), lapin::Error>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            err.message.starts_with("could not declare the queue"),
+            "{err}"
+        );
+        assert!(err.message.contains("did not answer"), "{err}");
+
+        let err = bounded(Duration::from_secs(1), "ctx", async {
+            Err::<(), _>("refused")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.message, "ctx: refused");
+    }
+
+    #[test]
+    fn no_connection_is_never_reused() {
+        assert!(!reusable(None, "amqp://u:p@localhost"));
+    }
+
+    /// Closing a conversation must not wait on the broker: an unsubscribed
+    /// conversation costs nothing, and a busy manager (a subscribe stuck on a
+    /// stalled broker) gets the unsubscribe queued behind it, not awaited.
+    #[tokio::test]
+    async fn unsubscribing_in_the_background_never_waits_for_the_broker() {
+        let manager = InboundQueueManager::new();
+        take_scheduled_for_test();
+        manager.unsubscribe_in_background(1);
+        assert!(take_scheduled_for_test().is_empty(), "nothing to end");
+
+        let stalled = manager.stall_for_test().await;
+        manager.unsubscribe_in_background(2);
+        assert_eq!(take_scheduled_for_test(), vec![2]);
+        drop(stalled);
+        // Once the broker side frees up, the queued unsubscribe runs.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.inner.connection.try_lock().is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn amqp_url() -> String {
+        std::env::var("CODEG_TEST_AMQP_URL").expect("CODEG_TEST_AMQP_URL")
+    }
+
+    /// A subscribe that fails halfway leaves no queue behind.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a RabbitMQ at CODEG_TEST_AMQP_URL"]
+    async fn a_failed_subscribe_deletes_its_queue() {
+        let conn = connect(&amqp_url()).await.unwrap();
+        let address = new_address();
+        // The broker refuses to declare an `amq.` exchange: a channel error
+        // after the queue was declared.
+        assert!(open_queue(&conn, &address, Some("amq.codeg-test"))
+            .await
+            .is_err());
+        let probe = conn.create_channel().await.unwrap();
+        let exists = probe
+            .queue_declare(
+                address.as_str().into(),
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await;
+        assert!(exists.is_err(), "the half-made queue must be gone");
+        let _ = conn.close(200, "OK".into()).await;
+    }
+
+    /// A subscribe for another broker URI does not ride the old connection.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a RabbitMQ at CODEG_TEST_AMQP_URL"]
+    async fn a_new_broker_uri_gets_a_new_connection() {
+        let first = amqp_url();
+        let second = format!(
+            "{}{}heartbeat=30",
+            first,
+            if first.contains('?') { "&" } else { "?" }
+        );
+        let manager = InboundQueueManager::new();
+        let info = || DiscoveryInfo {
+            title: None,
+            folder: None,
+            agent_type: "codex".into(),
+        };
+        manager
+            .subscribe(&first, 1, false, info(), &EventEmitter::Noop)
+            .await
+            .unwrap();
+        manager
+            .subscribe(&second, 2, false, info(), &EventEmitter::Noop)
+            .await
+            .unwrap();
+        let current = manager
+            .inner
+            .connection
+            .lock()
+            .await
+            .as_ref()
+            .map(|(u, _)| u.clone());
+        assert_eq!(current.as_deref(), Some(second.as_str()));
+        manager.shutdown().await;
     }
 
     #[test]

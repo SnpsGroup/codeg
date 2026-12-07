@@ -1568,15 +1568,7 @@ async fn build_tools_call_spawn(
             register_and_spawn(inflight, id, None, round_trip, render_task_ack).await
         }
         "reply_external_message" => {
-            let arg = |key: &str| {
-                arguments
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            let (Some(message_id), Some(text)) = (arg("message_id"), arg("text")) else {
+            let Some((message_id, text)) = parse_external_reply_args(&arguments) else {
                 return LineAction::Respond(err(
                     id,
                     -32602,
@@ -4561,6 +4553,18 @@ pub fn render_task_ack(outcome: &Value) -> Value {
         "isError": false,
         "structuredContent": outcome.clone(),
     })
+}
+
+/// The `message_id` and `text` of a `reply_external_message` call, or `None`
+/// when either is missing or blank. The text goes out exactly as the model
+/// wrote it, whitespace included.
+fn parse_external_reply_args(arguments: &Value) -> Option<(String, String)> {
+    let message_id = arguments.get("message_id")?.as_str()?.trim();
+    let text = arguments.get("text")?.as_str()?;
+    if message_id.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    Some((message_id.to_string(), text.to_string()))
 }
 
 /// Map a `reply_external_message` outcome (the same `{ recorded, note? }` ack)
@@ -8559,6 +8563,25 @@ mod tests {
                 unit: ScrollUnit::Page,
             }
         );
+    }
+
+    /// The reply text reaches the sender as written; only a blank one is
+    /// refused.
+    #[test]
+    fn external_reply_text_is_sent_untrimmed() {
+        let text = "  indented\n\n  code\n";
+        assert_eq!(
+            parse_external_reply_args(&json!({ "message_id": " m1 ", "text": text })),
+            Some(("m1".to_string(), text.to_string()))
+        );
+        for args in [
+            json!({ "message_id": "m1", "text": " \n\t" }),
+            json!({ "message_id": " ", "text": "hi" }),
+            json!({ "message_id": "m1" }),
+            json!({ "message_id": "m1", "text": 7 }),
+        ] {
+            assert_eq!(parse_external_reply_args(&args), None, "{args}");
+        }
     }
 
     /// A reply that was not sent is a tool error; a progress report that was

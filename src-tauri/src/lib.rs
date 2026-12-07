@@ -48,6 +48,7 @@ pub mod git_repo;
 /// The SpaceRing Harness catalog: the one client, cache and set of rules
 /// every request to it goes through (both runtimes).
 pub mod harness;
+pub mod inbound_queue;
 pub mod intern;
 pub mod keyring_store;
 pub mod logging;
@@ -191,6 +192,9 @@ mod tauri_app {
         if let Some(cm) = app.try_state::<ConnectionManager>() {
             tauri::async_runtime::block_on(cm.disconnect_all());
         }
+        // Delete the session queues now rather than leave it to the broker
+        // noticing the dropped connection.
+        tauri::async_runtime::block_on(crate::inbound_queue::manager().shutdown());
     }
 
     /// `--open` on the desktop: the conversation opens in THIS process, by the
@@ -1277,6 +1281,10 @@ mod tauri_app {
                             &feedback_for_init,
                         )
                         .await;
+                        crate::commands::inbound_queue::apply_persisted_inbound_queue_config(
+                            &db_for_init,
+                        )
+                        .await;
                         crate::commands::question::apply_persisted_question_config(
                             &db_for_init,
                             &question_for_init,
@@ -2244,6 +2252,13 @@ mod tauri_app {
                 feedback_commands::get_feedback_settings,
                 feedback_commands::set_feedback_settings,
                 feedback_commands::submit_session_feedback,
+                crate::commands::inbound_queue::get_inbound_queue_settings,
+                crate::commands::inbound_queue::set_inbound_queue_settings,
+                crate::commands::inbound_queue::test_inbound_queue_connection,
+                crate::commands::inbound_queue::inbound_queue_subscribe,
+                crate::commands::inbound_queue::inbound_queue_unsubscribe,
+                crate::commands::inbound_queue::inbound_queue_list,
+                crate::commands::inbound_queue::inbound_queue_resolve,
                 question_commands::get_question_settings,
                 question_commands::set_question_settings,
                 session_info_commands::get_session_info_settings,

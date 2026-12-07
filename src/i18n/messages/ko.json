@@ -64,7 +64,8 @@
       "browser": "브라우저 사용",
       "computer_use": "컴퓨터 사용",
       "quick_messages": "빠른 메시지",
-      "logs": "실행 로그"
+      "logs": "실행 로그",
+      "inbound_queue": "메시지 큐"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "제안된 계획",
         "planning": "계획 중…"
+      },
+      "inboundMessage": {
+        "from": "{sender}의 외부 메시지",
+        "queued": "{count}개 더",
+        "hint": "승인하면 이 텍스트가 내 메시지로 에이전트에게 전송됩니다.",
+        "wantsReply": "발신자가 답장을 요청했습니다. 승인하면 에이전트가 발신자에게 답장할 수 있습니다.",
+        "approve": "승인",
+        "reject": "거부",
+        "submitError": "완료하지 못했습니다. 다시 시도하세요."
+      },
+      "inboundQueue": {
+        "menuLabel": "외부 수신함",
+        "title": "외부 수신함",
+        "description": "외부 시스템이 AMQP로 이 대화에 메시지를 보낼 수 있게 합니다. 각 메시지는 승인하기 전까지 에이전트에게 전달되지 않습니다.",
+        "notEnabled": "메시지 큐가 활성화되어 있지 않습니다. 설정 › 메시지 큐에서 구성하세요.",
+        "address": "주소",
+        "copy": "주소 복사",
+        "discoverable": "검색 가능",
+        "discoverableHint": "브로커의 검색 요청에 이 대화의 제목, 폴더, 에이전트로 응답합니다.",
+        "discoverableOn": "검색 가능: 브로커의 검색 요청에 응답합니다.",
+        "discoverableOff": "검색 불가: 이 주소를 가진 사람만 보낼 수 있습니다.",
+        "repliesTitle": "에이전트가 보낸 답장",
+        "replyTo": "받는 사람: {recipient}",
+        "subscribe": "구독",
+        "unsubscribe": "구독 취소",
+        "close": "닫기"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN이 잠시 후 다시 시도하라고 요청했습니다.",
       "server": "SRN이 오류를 반환했습니다."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "메시지 큐",
+    "sectionDescription": "AMQP 브로커(RabbitMQ)에 연결하여 대화가 외부 메시지를 받을 수 있게 합니다. 승인 없이는 어떤 것도 에이전트에게 전달되지 않습니다.",
+    "enabled": "메시지 큐 사용",
+    "url": "브로커 URL",
+    "urlHint": "amqps://를 사용하세요. 평문 amqp://는 localhost에만 허용됩니다. URL에 자격 증명을 넣지 마세요.",
+    "username": "사용자 이름",
+    "password": "비밀번호",
+    "passwordStored": "저장됨. 유지하려면 비워 두세요.",
+    "saveNote": "저장하면 활성 구독이 모두 종료됩니다.",
+    "save": "저장",
+    "saved": "저장됨",
+    "test": "연결 테스트",
+    "testOk": "브로커에 연결되었습니다.",
+    "testFailed": "연결 실패: {error}"
   }
 }

@@ -61,7 +61,8 @@ use crate::acp::delegation::transport::{
     client_feedback_round_trip, client_list_assistants_round_trip, client_ping,
     client_result_schema_round_trip, client_resume_task_round_trip, client_round_trip,
     client_session_round_trip, client_status_round_trip, client_submit_result_round_trip,
-    client_task_complete_round_trip, client_task_progress_round_trip, BrokerAskRequest,
+    client_external_reply_round_trip, client_task_complete_round_trip,
+    client_task_progress_round_trip, BrokerAskRequest, BrokerExternalReplyRequest,
     BrokerBrowserActRequest, BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest,
     BrokerBrowserEvalRequest, BrokerBrowserSnapshotRequest, BrokerBrowserTabOpRequest,
     BrokerBrowserTabsRequest, BrokerCancelRequest, BrokerCancelTaskRequest,
@@ -219,6 +220,10 @@ pub struct CompanionFeatures {
     /// `computer_clipboard_read` / `computer_clipboard_write`, on the
     /// person's own switch on top of `computer`, as `computer_launch` is.
     pub computer_clipboard: bool,
+    /// `reply_external_message` — answer the sender of an external (AMQP)
+    /// message a person approved into this session. On when the inbound
+    /// queue setting is.
+    pub external_reply: bool,
 }
 
 impl CompanionFeatures {
@@ -245,6 +250,7 @@ impl CompanionFeatures {
                 computer: false,
                 computer_launch: false,
                 computer_clipboard: false,
+                external_reply: false,
             };
         };
         let mut f = Self {
@@ -262,6 +268,7 @@ impl CompanionFeatures {
             computer: false,
             computer_launch: false,
             computer_clipboard: false,
+            external_reply: false,
         };
         for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
             match tok {
@@ -279,6 +286,7 @@ impl CompanionFeatures {
                 "computer" => f.computer = true,
                 "computer_launch" => f.computer_launch = true,
                 "computer_clipboard" => f.computer_clipboard = true,
+                "external_reply" => f.external_reply = true,
                 _ => {}
             }
         }
@@ -292,6 +300,7 @@ impl CompanionFeatures {
             "ask_user_question" => self.ask,
             "get_session_info" => self.sessions,
             "task_progress" | "task_complete" => self.tasks,
+            "reply_external_message" => self.external_reply,
             "submit_result" => self.result,
             "create_automation" => self.automations,
             "create_work_task" => self.taskboard,
@@ -1556,6 +1565,32 @@ async fn build_tools_call_spawn(
             // cancel broker-side.
             let round_trip =
                 Box::pin(async move { client_task_progress_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_task_ack).await
+        }
+        "reply_external_message" => {
+            let arg = |key: &str| {
+                arguments
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let (Some(message_id), Some(text)) = (arg("message_id"), arg("text")) else {
+                return LineAction::Respond(err(
+                    id,
+                    -32602,
+                    "reply_external_message requires non-empty `message_id` and `text` strings",
+                ));
+            };
+            let req = BrokerExternalReplyRequest {
+                token: ctx.token.clone(),
+                message_id,
+                text,
+            };
+            // No external_handle: a sent message cannot be recalled.
+            let round_trip =
+                Box::pin(async move { client_external_reply_round_trip(&socket, &req).await });
             register_and_spawn(inflight, id, None, round_trip, render_task_ack).await
         }
         "task_complete" => {
@@ -4801,6 +4836,7 @@ mod tests {
             computer: false,
             computer_launch: false,
             computer_clipboard: false,
+            external_reply: false,
         })
     }
 
@@ -5433,6 +5469,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
     const BOTH: CompanionFeatures = CompanionFeatures {
         delegation: true,
@@ -5449,6 +5486,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
     const ASK_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -5465,6 +5503,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
     const SESSIONS_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -5481,6 +5520,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
 
     fn list_tool_names(action: LineAction) -> Vec<String> {
@@ -5973,6 +6013,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
     const TASKBOARD_ONLY: CompanionFeatures = CompanionFeatures {
         delegation: false,
@@ -5989,6 +6030,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
 
     /// The two authoring groups gate independently: enabling one must not
@@ -6025,6 +6067,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
 
     const PERSONAL_AGENT_TOOLS: [&str; 35] = [
@@ -7020,6 +7063,7 @@ mod tests {
         computer: false,
         computer_launch: false,
         computer_clipboard: false,
+        external_reply: false,
     };
 
     /// The browser group with `browser_eval` on top, which is the only way
@@ -7886,6 +7930,7 @@ mod tests {
         // The clipboard's two, the same way.
         const WITH_CLIPBOARD: CompanionFeatures = CompanionFeatures {
             computer_clipboard: true,
+            external_reply: false,
             ..COMPUTER_ONLY
         };
         let names = computer_names(&list_tool_names(

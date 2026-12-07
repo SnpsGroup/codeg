@@ -131,6 +131,34 @@ pub fn build_router_with_srn(
             post(handlers::feedback::submit_session_feedback),
         )
         .route(
+            "/get_inbound_queue_settings",
+            post(handlers::inbound_queue::get_inbound_queue_settings),
+        )
+        .route(
+            "/set_inbound_queue_settings",
+            post(handlers::inbound_queue::set_inbound_queue_settings),
+        )
+        .route(
+            "/test_inbound_queue_connection",
+            post(handlers::inbound_queue::test_inbound_queue_connection),
+        )
+        .route(
+            "/inbound_queue_subscribe",
+            post(handlers::inbound_queue::inbound_queue_subscribe),
+        )
+        .route(
+            "/inbound_queue_unsubscribe",
+            post(handlers::inbound_queue::inbound_queue_unsubscribe),
+        )
+        .route(
+            "/inbound_queue_list",
+            post(handlers::inbound_queue::inbound_queue_list),
+        )
+        .route(
+            "/inbound_queue_resolve",
+            post(handlers::inbound_queue::inbound_queue_resolve),
+        )
+        .route(
             "/get_question_settings",
             post(handlers::question::get_question_settings),
         )

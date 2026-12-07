@@ -590,6 +590,9 @@ impl DelegationListener {
             BrokerMessage::TaskComplete(req) => {
                 task_ack_response(self.process_task_complete(req).await)?
             }
+            BrokerMessage::ExternalReply(req) => BrokerResponse {
+                outcome: self.process_external_reply(req).await,
+            },
             // Both bounded and quick — a lookup, and a check against a
             // compiled schema — so no peer-close race either.
             BrokerMessage::ResultSchema(req) => BrokerResponse {
@@ -1199,6 +1202,34 @@ impl DelegationListener {
         self.tasks
             .report_progress(&entry.parent_connection_id, &req.message)
             .await
+    }
+
+    /// Validate the token, resolve the caller's OWN conversation from it, and
+    /// send the reply. The conversation is never taken from the request, so one
+    /// session cannot answer a message approved in another.
+    async fn process_external_reply(
+        &self,
+        req: crate::acp::delegation::transport::BrokerExternalReplyRequest,
+    ) -> serde_json::Value {
+        let conversation_id = match self.tokens.lookup(&req.token).await {
+            Some(entry) => {
+                self.parent_lookup
+                    .current_conversation_id(&entry.parent_connection_id)
+                    .await
+            }
+            None => None,
+        };
+        let result = match conversation_id {
+            Some(id) => crate::inbound_queue::manager()
+                .reply(id, &req.message_id, &req.text)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("this session has no external inbox".to_string()),
+        };
+        match result {
+            Ok(()) => serde_json::json!({ "recorded": true, "note": "Reply sent." }),
+            Err(note) => serde_json::json!({ "recorded": false, "note": note }),
+        }
     }
 
     /// Validate the token and hand the final verdict to the task engine.

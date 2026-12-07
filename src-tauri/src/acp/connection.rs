@@ -8477,6 +8477,8 @@ struct CompanionFeatureFlags {
     computer_launch: bool,
     /// `computer_clipboard_read` / `computer_clipboard_write`, the same.
     computer_clipboard: bool,
+    /// `reply_external_message`, gated by the inbound-queue setting.
+    external_reply: bool,
 }
 
 /// The `--features` value for a companion launch, or `None` when no group is
@@ -8531,6 +8533,9 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
     }
     if flags.computer && flags.computer_clipboard {
         features.push("computer_clipboard");
+    }
+    if flags.external_reply {
+        features.push("external_reply");
     }
     if features.is_empty() {
         return None;
@@ -8671,6 +8676,8 @@ where
             && injection.computer.is_launch_enabled().await,
         computer_clipboard: injection.computer.is_served()
             && injection.computer.is_clipboard_enabled().await,
+        // The personal agent's conversations are not ones a person subscribes.
+        external_reply: crate::inbound_queue::is_enabled() && !groups.personal_agent,
     };
     // `None` (no feature enabled) short-circuits BEFORE the binary lookup, the
     // token registration and the server append: there is no companion to launch,
@@ -49858,10 +49865,11 @@ mod tests {
                 computer: true,
                 computer_launch: true,
                 computer_clipboard: true,
+                external_reply: true,
             }),
             Some(
                 "delegation,feedback,ask,sessions,tasks,result,automations,taskboard,\
-                 personal_agent,browser,browser_eval,computer,computer_launch,computer_clipboard"
+                 personal_agent,browser,browser_eval,computer,computer_launch,computer_clipboard,external_reply"
                     .to_string()
             )
         );

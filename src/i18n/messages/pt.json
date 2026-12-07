@@ -64,7 +64,8 @@
       "browser": "Uso do navegador",
       "computer_use": "Uso do computador",
       "quick_messages": "Mensagens rápidas",
-      "logs": "Registros de execução"
+      "logs": "Registros de execução",
+      "inbound_queue": "Fila de mensagens"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "Plano proposto",
         "planning": "A planear…"
+      },
+      "inboundMessage": {
+        "from": "Mensagem externa de {sender}",
+        "queued": "+{count} na fila",
+        "hint": "Aprovar envia este texto ao agente como uma mensagem sua.",
+        "wantsReply": "O remetente pediu uma resposta. Se você aprovar, o agente poderá responder a ele.",
+        "approve": "Aprovar",
+        "reject": "Rejeitar",
+        "submitError": "Não foi possível concluir. Tente novamente."
+      },
+      "inboundQueue": {
+        "menuLabel": "Caixa de entrada externa",
+        "title": "Caixa de entrada externa",
+        "description": "Permite que sistemas externos enviem mensagens a esta conversa por AMQP. Cada mensagem aguarda a sua aprovação antes de chegar ao agente.",
+        "notEnabled": "A fila de mensagens não está ativada. Configure em Configurações › Fila de mensagens.",
+        "address": "Endereço",
+        "copy": "Copiar endereço",
+        "discoverable": "Descobrível",
+        "discoverableHint": "Responde a pedidos de descoberta no broker com o título, a pasta e o agente desta conversa.",
+        "discoverableOn": "Descobrível: responde a pedidos de descoberta no broker.",
+        "discoverableOff": "Não descobrível: só quem tem este endereço pode enviar.",
+        "repliesTitle": "Respostas enviadas pelo agente",
+        "replyTo": "Para {recipient}",
+        "subscribe": "Inscrever",
+        "unsubscribe": "Cancelar inscrição",
+        "close": "Fechar"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "O SRN pediu que o Codeg espere antes de tentar novamente.",
       "server": "O SRN respondeu com um erro."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "Fila de mensagens",
+    "sectionDescription": "Conecte a um broker AMQP (RabbitMQ) para que as conversas recebam mensagens externas. Nada chega a um agente sem a sua aprovação.",
+    "enabled": "Ativar a fila de mensagens",
+    "url": "URL do broker",
+    "urlHint": "Use amqps://. amqp:// sem TLS só é aceito para localhost. Não coloque credenciais na URL.",
+    "username": "Usuário",
+    "password": "Senha",
+    "passwordStored": "Armazenada. Deixe em branco para manter.",
+    "saveNote": "Salvar encerra todas as inscrições ativas.",
+    "save": "Salvar",
+    "saved": "Salvo",
+    "test": "Testar conexão",
+    "testOk": "Conectado ao broker.",
+    "testFailed": "Falha na conexão: {error}"
   }
 }

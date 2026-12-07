@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Circle,
   EllipsisVertical,
+  Inbox,
   Info,
   Pencil,
   Pin,
@@ -64,6 +65,8 @@ import {
 import { SessionDetailsDialog } from "./session-details-dialog"
 import { ConversationHeaderTags } from "./conversation-tag-picker"
 import { useIsMobile } from "@/hooks/use-mobile"
+import { useInboundSubscription } from "@/stores/inbound-queue-store"
+import { InboundQueueDialog } from "./inbound-queue-dialog"
 
 interface ConversationDetailHeaderProps {
   tabId: string
@@ -151,6 +154,10 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
   const isMobile = useIsMobile()
 
   const [details, setDetails] = useState<ActiveSessionDetails | null>(null)
+  const tInbox = useTranslations("Folder.chat.inboundQueue")
+  const inboxSubscribed = useInboundSubscription(conversationId) !== undefined
+  // Snapshot of the conversation the inbox dialog was opened for (see below).
+  const [inboxTarget, setInboxTarget] = useState<number | null>(null)
   // Snapshot the action target when a dialog OPENS. The header is a SINGLE
   // instance reused across active tabs (see conversation-detail-panel), and the
   // global tab-switch / close-tab shortcuts still fire while a dialog is open —
@@ -298,6 +305,19 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
         ) : null}
       </div>
       <div className="flex shrink-0 items-center">
+        {/* Standing state, like a pin: this conversation is accepting
+            external messages. */}
+        {inboxSubscribed && (
+          <button
+            type="button"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-primary transition-colors hover:text-primary/80"
+            aria-label={tInbox("menuLabel")}
+            title={tInbox("menuLabel")}
+            onClick={() => setInboxTarget(conversationId)}
+          >
+            <Inbox className="h-4 w-4" />
+          </button>
+        )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
@@ -336,6 +356,13 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
             >
               <Info className="h-4 w-4" />
               {tDetails("menuLabel")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              disabled={!persisted}
+              onSelect={() => setInboxTarget(conversationId)}
+            >
+              <Inbox className="h-4 w-4" />
+              {tInbox("menuLabel")}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuSub>
@@ -420,6 +447,11 @@ export const ConversationDetailHeader = memo(function ConversationDetailHeader({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <InboundQueueDialog
+        conversationId={inboxTarget}
+        onClose={() => setInboxTarget(null)}
+      />
 
       {details?.summary && (
         <SessionDetailsDialog

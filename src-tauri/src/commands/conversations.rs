@@ -3055,9 +3055,20 @@ pub async fn update_conversation_status_core(
         serde_json::from_value(serde_json::Value::String(status)).map_err(|e| {
             AppCommandError::invalid_input("Invalid conversation status").with_detail(e.to_string())
         })?;
+    let closes = matches!(
+        status_enum,
+        conversation::ConversationStatus::Completed | conversation::ConversationStatus::Cancelled
+    );
     conversation_service::update_status(conn, conversation_id, status_enum)
         .await
-        .map_err(AppCommandError::from)
+        .map_err(AppCommandError::from)?;
+    if closes {
+        // The session is over: its external inbox (and queue) goes with it.
+        crate::inbound_queue::manager()
+            .unsubscribe(conversation_id)
+            .await;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "tauri-runtime")]
@@ -3207,6 +3218,9 @@ pub async fn delete_conversation_with_cleanup_core(
     // that still has work in flight, so without this a background task or a
     // Remote Control session would run on for a conversation nobody can open.
     manager.disconnect_by_conversation_id(conversation_id).await;
+    crate::inbound_queue::manager()
+        .unsubscribe(conversation_id)
+        .await;
     emit_conversation_deleted(emitter, conversation_id);
     // A removed delegation child drops its parent's child_count (→ 0 hides the
     // chevron). Re-emit the parent from the authoritative aggregate so every

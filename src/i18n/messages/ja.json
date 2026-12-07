@@ -64,7 +64,8 @@
       "browser": "ブラウザ操作",
       "computer_use": "コンピューター操作",
       "quick_messages": "クイックメッセージ",
-      "logs": "実行ログ"
+      "logs": "実行ログ",
+      "inbound_queue": "メッセージキュー"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "提案された計画",
         "planning": "計画中…"
+      },
+      "inboundMessage": {
+        "from": "{sender} からの外部メッセージ",
+        "queued": "ほか {count} 件",
+        "hint": "承認すると、このテキストがあなたのメッセージとしてエージェントに送信されます。",
+        "wantsReply": "送信者は返信を求めています。承認すると、エージェントは送信者に返信できるようになります。",
+        "approve": "承認",
+        "reject": "拒否",
+        "submitError": "完了できませんでした。もう一度お試しください。"
+      },
+      "inboundQueue": {
+        "menuLabel": "外部受信箱",
+        "title": "外部受信箱",
+        "description": "外部システムが AMQP 経由でこの会話にメッセージを送信できるようにします。各メッセージは、あなたが承認するまでエージェントに渡されません。",
+        "notEnabled": "メッセージキューが有効になっていません。設定 › メッセージキュー で設定してください。",
+        "address": "アドレス",
+        "copy": "アドレスをコピー",
+        "discoverable": "検出可能",
+        "discoverableHint": "ブローカー上の検出リクエストに、この会話のタイトル、フォルダー、エージェントを返します。",
+        "discoverableOn": "検出可能：ブローカー上の検出リクエストに応答します。",
+        "discoverableOff": "検出不可：このアドレスを知っている人だけが送信できます。",
+        "repliesTitle": "エージェントが送信した返信",
+        "replyTo": "宛先：{recipient}",
+        "subscribe": "購読",
+        "unsubscribe": "購読を解除",
+        "close": "閉じる"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN から、しばらく待ってから再試行するよう求められました。",
       "server": "SRN がエラーを返しました。"
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "メッセージキュー",
+    "sectionDescription": "AMQP ブローカー（RabbitMQ）に接続し、会話が外部メッセージを受信できるようにします。あなたの承認なしにエージェントへ届くものはありません。",
+    "enabled": "メッセージキューを有効にする",
+    "url": "ブローカー URL",
+    "urlHint": "amqps:// を使用してください。平文の amqp:// は localhost のみ使用できます。URL に認証情報を含めないでください。",
+    "username": "ユーザー名",
+    "password": "パスワード",
+    "passwordStored": "保存済み。変更しない場合は空のままにします。",
+    "saveNote": "保存すると、有効な購読はすべて終了します。",
+    "save": "保存",
+    "saved": "保存しました",
+    "test": "接続をテスト",
+    "testOk": "ブローカーに接続しました。",
+    "testFailed": "接続に失敗しました：{error}"
   }
 }

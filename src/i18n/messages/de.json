@@ -64,7 +64,8 @@
       "browser": "Browsernutzung",
       "computer_use": "Computernutzung",
       "quick_messages": "Schnellnachrichten",
-      "logs": "Laufzeitprotokolle"
+      "logs": "Laufzeitprotokolle",
+      "inbound_queue": "Nachrichtenwarteschlange"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "Vorgeschlagener Plan",
         "planning": "Wird geplant…"
+      },
+      "inboundMessage": {
+        "from": "Externe Nachricht von {sender}",
+        "queued": "+{count} weitere",
+        "hint": "Mit der Genehmigung wird dieser Text als Ihre Nachricht an den Agenten gesendet.",
+        "wantsReply": "Der Absender bittet um eine Antwort. Wenn Sie genehmigen, kann der Agent ihm antworten.",
+        "approve": "Genehmigen",
+        "reject": "Ablehnen",
+        "submitError": "Das hat nicht geklappt. Versuchen Sie es erneut."
+      },
+      "inboundQueue": {
+        "menuLabel": "Externer Posteingang",
+        "title": "Externer Posteingang",
+        "description": "Erlaubt externen Systemen, über AMQP Nachrichten an diese Unterhaltung zu senden. Jede Nachricht wartet auf Ihre Genehmigung, bevor der Agent sie sieht.",
+        "notEnabled": "Die Nachrichtenwarteschlange ist nicht aktiviert. Richten Sie sie unter Einstellungen › Nachrichtenwarteschlange ein.",
+        "address": "Adresse",
+        "copy": "Adresse kopieren",
+        "discoverable": "Auffindbar",
+        "discoverableHint": "Beantwortet Suchanfragen auf dem Broker mit Titel, Ordner und Agent dieser Unterhaltung.",
+        "discoverableOn": "Auffindbar: beantwortet Suchanfragen auf dem Broker.",
+        "discoverableOff": "Nicht auffindbar: Nur wer diese Adresse hat, kann senden.",
+        "repliesTitle": "Vom Agenten gesendete Antworten",
+        "replyTo": "An {recipient}",
+        "subscribe": "Abonnieren",
+        "unsubscribe": "Abbestellen",
+        "close": "Schließen"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN hat Codeg gebeten, vor einem neuen Versuch zu warten.",
       "server": "SRN hat mit einem Fehler geantwortet."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "Nachrichtenwarteschlange",
+    "sectionDescription": "Verbinden Sie einen AMQP-Broker (RabbitMQ), damit Unterhaltungen externe Nachrichten empfangen können. Nichts erreicht einen Agenten ohne Ihre Genehmigung.",
+    "enabled": "Nachrichtenwarteschlange aktivieren",
+    "url": "Broker-URL",
+    "urlHint": "Verwenden Sie amqps://. Unverschlüsseltes amqp:// wird nur für localhost akzeptiert. Keine Zugangsdaten in die URL schreiben.",
+    "username": "Benutzername",
+    "password": "Passwort",
+    "passwordStored": "Gespeichert. Leer lassen, um es beizubehalten.",
+    "saveNote": "Speichern beendet alle aktiven Abonnements.",
+    "save": "Speichern",
+    "saved": "Gespeichert",
+    "test": "Verbindung testen",
+    "testOk": "Mit dem Broker verbunden.",
+    "testFailed": "Verbindung fehlgeschlagen: {error}"
   }
 }

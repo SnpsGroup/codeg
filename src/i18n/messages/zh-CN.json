@@ -64,7 +64,8 @@
       "browser": "浏览器操作",
       "computer_use": "电脑操作",
       "quick_messages": "快捷消息",
-      "logs": "运行日志"
+      "logs": "运行日志",
+      "inbound_queue": "消息队列"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "计划提案",
         "planning": "规划中…"
+      },
+      "inboundMessage": {
+        "from": "来自 {sender} 的外部消息",
+        "queued": "还有 {count} 条",
+        "hint": "批准后，这段文字将作为你的消息发送给智能体。",
+        "wantsReply": "发送方请求回复。批准后，智能体可以回复对方。",
+        "approve": "批准",
+        "reject": "拒绝",
+        "submitError": "操作未完成，请重试。"
+      },
+      "inboundQueue": {
+        "menuLabel": "外部收件箱",
+        "title": "外部收件箱",
+        "description": "允许外部系统通过 AMQP 向此会话发送消息。每条消息都需经你批准后才会交给智能体。",
+        "notEnabled": "消息队列尚未启用。请在 设置 › 消息队列 中配置。",
+        "address": "地址",
+        "copy": "复制地址",
+        "discoverable": "可被发现",
+        "discoverableHint": "在 Broker 上响应发现请求，返回此会话的标题、文件夹和智能体。",
+        "discoverableOn": "可被发现：会响应 Broker 上的发现请求。",
+        "discoverableOff": "不可被发现：只有持有此地址的人才能发送。",
+        "repliesTitle": "智能体已发送的回复",
+        "replyTo": "发给 {recipient}",
+        "subscribe": "订阅",
+        "unsubscribe": "取消订阅",
+        "close": "关闭"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN 要求 Codeg 稍后再试。",
       "server": "SRN 返回了错误。"
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "消息队列",
+    "sectionDescription": "连接 AMQP Broker（RabbitMQ），让会话可以接收外部消息。未经你批准，任何内容都不会到达智能体。",
+    "enabled": "启用消息队列",
+    "url": "Broker 地址",
+    "urlHint": "请使用 amqps://。明文 amqp:// 仅允许用于 localhost。不要在地址中包含凭据。",
+    "username": "用户名",
+    "password": "密码",
+    "passwordStored": "已保存，留空则保持不变。",
+    "saveNote": "保存会结束所有正在进行的订阅。",
+    "save": "保存",
+    "saved": "已保存",
+    "test": "测试连接",
+    "testOk": "已连接到 Broker。",
+    "testFailed": "连接失败：{error}"
   }
 }

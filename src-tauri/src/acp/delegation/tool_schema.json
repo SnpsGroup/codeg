@@ -115,6 +115,27 @@
     }
   },
   {
+    "name": "reply_external_message",
+    "description": "Send a reply to the external sender of a message that arrived in this session marked `[External message from ... via AMQP, id=...]`. Use it only when that message, or the user, asks for a reply, and only with the id from that marker. The reply leaves codeg and cannot be recalled: send only what the user would want that sender to see.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "message_id",
+        "text"
+      ],
+      "properties": {
+        "message_id": {
+          "type": "string",
+          "description": "The id from the external message's marker."
+        },
+        "text": {
+          "type": "string",
+          "description": "Plain-text reply, at most 16 KB."
+        }
+      }
+    }
+  },
+  {
     "name": "ask_user_question",
     "description": "Ask the user 1-4 multiple-choice questions and block until they answer. Only for a decision that is genuinely theirs and can't be settled from the request, the code or sensible defaults — not for open-ended questions or 'should I proceed?'. The user can always type their own answer, so don't add an 'Other' option; put a recommended option first, labelled ' (Recommended)'. Once answered, act on it: do not call again to confirm you may proceed.",
     "inputSchema": {

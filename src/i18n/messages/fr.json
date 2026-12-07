@@ -64,7 +64,8 @@
       "browser": "Utilisation du navigateur",
       "computer_use": "Utilisation de l'ordinateur",
       "quick_messages": "Messages rapides",
-      "logs": "Journaux d'exécution"
+      "logs": "Journaux d'exécution",
+      "inbound_queue": "File de messages"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "Plan proposé",
         "planning": "Planification…"
+      },
+      "inboundMessage": {
+        "from": "Message externe de {sender}",
+        "queued": "+{count} en attente",
+        "hint": "Approuver envoie ce texte à l’agent comme un message de votre part.",
+        "wantsReply": "L’expéditeur a demandé une réponse. Si vous approuvez, l’agent pourra lui répondre.",
+        "approve": "Approuver",
+        "reject": "Rejeter",
+        "submitError": "L’opération a échoué. Réessayez."
+      },
+      "inboundQueue": {
+        "menuLabel": "Boîte de réception externe",
+        "title": "Boîte de réception externe",
+        "description": "Permet à des systèmes externes d’envoyer des messages à cette conversation via AMQP. Chaque message attend votre approbation avant d’atteindre l’agent.",
+        "notEnabled": "La file de messages n’est pas activée. Configurez-la dans Paramètres › File de messages.",
+        "address": "Adresse",
+        "copy": "Copier l’adresse",
+        "discoverable": "Découvrable",
+        "discoverableHint": "Répond aux demandes de découverte sur le broker avec le titre, le dossier et l’agent de cette conversation.",
+        "discoverableOn": "Découvrable : répond aux demandes de découverte sur le broker.",
+        "discoverableOff": "Non découvrable : seuls ceux qui ont cette adresse peuvent envoyer.",
+        "repliesTitle": "Réponses envoyées par l’agent",
+        "replyTo": "À {recipient}",
+        "subscribe": "S’abonner",
+        "unsubscribe": "Se désabonner",
+        "close": "Fermer"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN a demandé à Codeg d'attendre avant de réessayer.",
       "server": "SRN a répondu par une erreur."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "File de messages",
+    "sectionDescription": "Connectez-vous à un broker AMQP (RabbitMQ) pour que les conversations reçoivent des messages externes. Rien n’atteint un agent sans votre approbation.",
+    "enabled": "Activer la file de messages",
+    "url": "URL du broker",
+    "urlHint": "Utilisez amqps://. amqp:// sans TLS n’est accepté que pour localhost. Ne mettez pas d’identifiants dans l’URL.",
+    "username": "Nom d’utilisateur",
+    "password": "Mot de passe",
+    "passwordStored": "Enregistré. Laissez vide pour le conserver.",
+    "saveNote": "L’enregistrement met fin à tous les abonnements actifs.",
+    "save": "Enregistrer",
+    "saved": "Enregistré",
+    "test": "Tester la connexion",
+    "testOk": "Connecté au broker.",
+    "testFailed": "Échec de la connexion : {error}"
   }
 }

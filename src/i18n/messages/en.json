@@ -64,7 +64,8 @@
       "browser": "Browser Use",
       "computer_use": "Computer Use",
       "quick_messages": "Quick Messages",
-      "logs": "Runtime Logs"
+      "logs": "Runtime Logs",
+      "inbound_queue": "Message Queue"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "Proposed plan",
         "planning": "Planning…"
+      },
+      "inboundMessage": {
+        "from": "External message from {sender}",
+        "queued": "+{count} more",
+        "hint": "Approving sends this text to the agent as your message.",
+        "wantsReply": "The sender asked for a reply. If you approve, the agent will be able to reply to them.",
+        "approve": "Approve",
+        "reject": "Reject",
+        "submitError": "That did not go through. Try again."
+      },
+      "inboundQueue": {
+        "menuLabel": "External inbox",
+        "title": "External inbox",
+        "description": "Let external systems send messages to this conversation over AMQP. Each message waits for your approval before the agent sees it.",
+        "notEnabled": "The message queue is not enabled. Set it up in Settings › Message Queue.",
+        "address": "Address",
+        "copy": "Copy address",
+        "discoverable": "Discoverable",
+        "discoverableHint": "Answer discovery requests on the broker with this conversation's title, folder and agent.",
+        "discoverableOn": "Discoverable: answers discovery requests on the broker.",
+        "discoverableOff": "Not discoverable: only those who have this address can send.",
+        "repliesTitle": "Replies sent by the agent",
+        "replyTo": "To {recipient}",
+        "subscribe": "Subscribe",
+        "unsubscribe": "Unsubscribe",
+        "close": "Close"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN asked Codeg to wait before trying again.",
       "server": "SRN answered with an error."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "Message Queue",
+    "sectionDescription": "Connect to an AMQP broker (RabbitMQ) so conversations can receive external messages. Nothing reaches an agent without your approval.",
+    "enabled": "Enable the message queue",
+    "url": "Broker URL",
+    "urlHint": "Use amqps://. Plain amqp:// is accepted only for localhost. Do not put credentials in the URL.",
+    "username": "Username",
+    "password": "Password",
+    "passwordStored": "Stored. Leave empty to keep it.",
+    "saveNote": "Saving ends every active subscription.",
+    "save": "Save",
+    "saved": "Saved",
+    "test": "Test connection",
+    "testOk": "Connected to the broker.",
+    "testFailed": "Connection failed: {error}"
   }
 }

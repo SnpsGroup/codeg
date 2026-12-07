@@ -42,6 +42,7 @@ pub mod deepseek_settings;
 pub mod delegation;
 pub mod experts;
 pub mod feedback;
+pub mod inbound_queue;
 #[cfg(feature = "tauri-runtime")]
 pub mod file_io;
 pub mod folder_commands;

@@ -9247,3 +9247,46 @@ export interface DeepSeekProviderRoutes {
    *  keep the routes they had until the rows are fixed. */
   invalid: string | null
 }
+
+/** Global side-channel for the per-conversation AMQP inbox: a subscription,
+ *  its pending cards or its sent replies changed (`conversation_id`), or the
+ *  broker settings did (`null`). Clients re-read via `inboundQueueList`.
+ *  Mirrors the Rust `INBOUND_QUEUE_CHANGED_EVENT`. */
+export const INBOUND_QUEUE_CHANGED_EVENT = "inbound-queue://changed"
+
+/** An external message waiting for the user to approve or reject it. */
+export interface InboundMessage {
+  id: string
+  /** The publisher's user id, verified by the broker. */
+  sender: string
+  /** Untrusted text: render it as plain text, never as markdown. */
+  text: string
+  received_at: string
+  wants_reply: boolean
+}
+
+/** A reply the agent sent back to the sender of an approved message. */
+export interface InboundSentReply {
+  message_id: string
+  recipient: string
+  text: string
+  sent_at: string
+}
+
+export interface InboundSubscription {
+  conversation_id: number
+  /** The queue name publishers send to. */
+  address: string
+  discoverable: boolean
+  pending: InboundMessage[]
+  replies: InboundSentReply[]
+}
+
+export interface InboundQueueSettings {
+  enabled: boolean
+  /** `amqps://host[:port][/vhost]`, without credentials. */
+  url: string
+  username: string
+  /** Whether a password is stored. The password itself is never read back. */
+  has_password: boolean
+}

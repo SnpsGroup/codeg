@@ -64,7 +64,8 @@
       "browser": "瀏覽器操作",
       "computer_use": "電腦操作",
       "quick_messages": "快捷訊息",
-      "logs": "執行日誌"
+      "logs": "執行日誌",
+      "inbound_queue": "訊息佇列"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "計劃提案",
         "planning": "規劃中…"
+      },
+      "inboundMessage": {
+        "from": "來自 {sender} 的外部訊息",
+        "queued": "還有 {count} 則",
+        "hint": "核准後，這段文字會作為你的訊息傳送給智慧體。",
+        "wantsReply": "傳送方要求回覆。核准後，智慧體可以回覆對方。",
+        "approve": "核准",
+        "reject": "拒絕",
+        "submitError": "操作未完成，請再試一次。"
+      },
+      "inboundQueue": {
+        "menuLabel": "外部收件匣",
+        "title": "外部收件匣",
+        "description": "允許外部系統透過 AMQP 向此對話傳送訊息。每則訊息都需經你核准後才會交給智慧體。",
+        "notEnabled": "訊息佇列尚未啟用。請在 設定 › 訊息佇列 中設定。",
+        "address": "位址",
+        "copy": "複製位址",
+        "discoverable": "可被探索",
+        "discoverableHint": "在 Broker 上回應探索請求，傳回此對話的標題、資料夾和智慧體。",
+        "discoverableOn": "可被探索：會回應 Broker 上的探索請求。",
+        "discoverableOff": "不可被探索：只有持有此位址的人才能傳送。",
+        "repliesTitle": "智慧體已傳送的回覆",
+        "replyTo": "傳給 {recipient}",
+        "subscribe": "訂閱",
+        "unsubscribe": "取消訂閱",
+        "close": "關閉"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN 要求 Codeg 稍後再試。",
       "server": "SRN 回傳了錯誤。"
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "訊息佇列",
+    "sectionDescription": "連線到 AMQP Broker（RabbitMQ），讓對話可以接收外部訊息。未經你核准，任何內容都不會到達智慧體。",
+    "enabled": "啟用訊息佇列",
+    "url": "Broker 位址",
+    "urlHint": "請使用 amqps://。明文 amqp:// 僅允許用於 localhost。不要在位址中包含憑證。",
+    "username": "使用者名稱",
+    "password": "密碼",
+    "passwordStored": "已儲存，留空則保持不變。",
+    "saveNote": "儲存會結束所有進行中的訂閱。",
+    "save": "儲存",
+    "saved": "已儲存",
+    "test": "測試連線",
+    "testOk": "已連線到 Broker。",
+    "testFailed": "連線失敗：{error}"
   }
 }

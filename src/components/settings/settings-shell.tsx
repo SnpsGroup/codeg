@@ -14,6 +14,7 @@ import {
   FileSpreadsheet,
   GitBranch,
   Globe,
+  Inbox,
   Keyboard,
   Menu,
   MessageSquareText,
@@ -53,6 +54,7 @@ interface SettingsNavItem {
     | "shortcuts"
     | "version_control"
     | "chat_channels"
+    | "inbound_queue"
     | "system"
     | "web_service"
     | "logs"
@@ -114,6 +116,11 @@ const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     href: "/settings/chat-channels",
     labelKey: "chat_channels",
     icon: SendHorizontal,
+  },
+  {
+    href: "/settings/inbound-queue",
+    labelKey: "inbound_queue",
+    icon: Inbox,
   },
   {
     href: "/settings/web-service",

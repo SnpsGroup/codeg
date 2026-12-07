@@ -1,3 +1,4 @@
+import type { InboundQueueSettings, InboundSubscription } from "./types"
 import {
   getActiveRemoteConnectionId,
   getShellTransport,
@@ -7838,4 +7839,67 @@ export async function forgeAutoScanNow(
   folderId: number
 ): Promise<ForgeAutoScanReport> {
   return getTransport().call("forge_auto_scan_now", { folderId })
+}
+
+// ── Per-conversation AMQP inbox ──
+
+export async function getInboundQueueSettings(): Promise<InboundQueueSettings> {
+  return getTransport().call("get_inbound_queue_settings")
+}
+
+/** `password` is only sent when the user typed a new one; omitted keeps the
+ *  stored one. Saving ends every live subscription. */
+export async function setInboundQueueSettings(
+  settings: InboundQueueSettings,
+  password?: string
+): Promise<InboundQueueSettings> {
+  return getTransport().call("set_inbound_queue_settings", {
+    settings,
+    password: password || null,
+  })
+}
+
+export async function testInboundQueueConnection(
+  settings: InboundQueueSettings,
+  password?: string
+): Promise<void> {
+  return getTransport().call("test_inbound_queue_connection", {
+    settings,
+    password: password || null,
+  })
+}
+
+export async function inboundQueueSubscribe(
+  conversationId: number,
+  discoverable: boolean
+): Promise<InboundSubscription> {
+  return getTransport().call("inbound_queue_subscribe", {
+    conversationId,
+    discoverable,
+  })
+}
+
+export async function inboundQueueUnsubscribe(
+  conversationId: number
+): Promise<void> {
+  return getTransport().call("inbound_queue_unsubscribe", { conversationId })
+}
+
+export async function inboundQueueList(): Promise<InboundSubscription[]> {
+  return getTransport().call("inbound_queue_list")
+}
+
+/** Approve or reject a pending message. Approved → the prompt to send, with
+ *  its provenance header already attached. Rejects if another client already
+ *  handled the message. */
+export async function inboundQueueResolve(
+  conversationId: number,
+  messageId: string,
+  accept: boolean
+): Promise<string | null> {
+  return getTransport().call("inbound_queue_resolve", {
+    conversationId,
+    messageId,
+    accept,
+  })
 }

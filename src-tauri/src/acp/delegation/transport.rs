@@ -437,6 +437,18 @@ pub struct BrokerComputerSnapshotRequest {
     pub request: crate::acp::computer_tools::SnapshotRequest,
 }
 
+/// Send the agent's reply to the sender of an approved external (AMQP)
+/// message. Backs the `reply_external_message` MCP tool. Authenticated by the
+/// per-launch `token`; the listener resolves the parent connection's own
+/// conversation from it, and the destination from `message_id` — the caller
+/// never names where the reply goes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerExternalReplyRequest {
+    pub token: String,
+    pub message_id: String,
+    pub text: String,
+}
+
 /// Predicates checked against one shared window. Backs `computer_verify`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerComputerVerifyRequest {
@@ -478,6 +490,7 @@ pub enum BrokerMessage {
     SessionInfo(BrokerSessionRequest),
     TaskProgress(BrokerTaskProgressRequest),
     TaskComplete(BrokerTaskCompleteRequest),
+    ExternalReply(BrokerExternalReplyRequest),
     ResultSchema(BrokerResultSchemaRequest),
     SubmitResult(BrokerSubmitResultRequest),
     CreateAutomation(BrokerCreateAutomationRequest),
@@ -768,6 +781,15 @@ pub async fn client_session_round_trip(
     req: &BrokerSessionRequest,
 ) -> io::Result<BrokerResponse> {
     message_round_trip(socket_path, &BrokerMessage::SessionInfo(req.clone())).await
+}
+
+/// Dispatch a `reply_external_message` request and read back the
+/// `{ recorded, note }` ack.
+pub async fn client_external_reply_round_trip(
+    socket_path: &str,
+    req: &BrokerExternalReplyRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::ExternalReply(req.clone())).await
 }
 
 /// Dispatch a `task_progress` report and read back the `{ recorded }` ack.

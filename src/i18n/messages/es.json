@@ -64,7 +64,8 @@
       "browser": "Uso del navegador",
       "computer_use": "Uso del ordenador",
       "quick_messages": "Mensajes rápidos",
-      "logs": "Registros de ejecución"
+      "logs": "Registros de ejecución",
+      "inbound_queue": "Cola de mensajes"
     }
   },
   "AppearanceSettings": {
@@ -4489,6 +4490,32 @@
       "proposedPlan": {
         "title": "Plan propuesto",
         "planning": "Planificando…"
+      },
+      "inboundMessage": {
+        "from": "Mensaje externo de {sender}",
+        "queued": "+{count} en cola",
+        "hint": "Al aprobar, este texto se envía al agente como un mensaje tuyo.",
+        "wantsReply": "El remitente pidió una respuesta. Si apruebas, el agente podrá responderle.",
+        "approve": "Aprobar",
+        "reject": "Rechazar",
+        "submitError": "No se pudo completar. Inténtalo de nuevo."
+      },
+      "inboundQueue": {
+        "menuLabel": "Bandeja de entrada externa",
+        "title": "Bandeja de entrada externa",
+        "description": "Permite que sistemas externos envíen mensajes a esta conversación por AMQP. Cada mensaje espera tu aprobación antes de llegar al agente.",
+        "notEnabled": "La cola de mensajes no está activada. Configúrala en Ajustes › Cola de mensajes.",
+        "address": "Dirección",
+        "copy": "Copiar dirección",
+        "discoverable": "Detectable",
+        "discoverableHint": "Responde a las solicitudes de descubrimiento del broker con el título, la carpeta y el agente de esta conversación.",
+        "discoverableOn": "Detectable: responde a las solicitudes de descubrimiento del broker.",
+        "discoverableOff": "No detectable: solo quien tenga esta dirección puede enviar.",
+        "repliesTitle": "Respuestas enviadas por el agente",
+        "replyTo": "Para {recipient}",
+        "subscribe": "Suscribir",
+        "unsubscribe": "Cancelar suscripción",
+        "close": "Cerrar"
       }
     },
     "diffPreview": {
@@ -13479,5 +13506,21 @@
       "rateLimited": "SRN pidió a Codeg esperar antes de reintentar.",
       "server": "SRN respondió con un error."
     }
+  },
+  "InboundQueueSettings": {
+    "sectionTitle": "Cola de mensajes",
+    "sectionDescription": "Conéctate a un broker AMQP (RabbitMQ) para que las conversaciones reciban mensajes externos. Nada llega a un agente sin tu aprobación.",
+    "enabled": "Activar la cola de mensajes",
+    "url": "URL del broker",
+    "urlHint": "Usa amqps://. amqp:// sin TLS solo se acepta para localhost. No pongas credenciales en la URL.",
+    "username": "Usuario",
+    "password": "Contraseña",
+    "passwordStored": "Guardada. Déjala vacía para conservarla.",
+    "saveNote": "Guardar finaliza todas las suscripciones activas.",
+    "save": "Guardar",
+    "saved": "Guardado",
+    "test": "Probar conexión",
+    "testOk": "Conectado al broker.",
+    "testFailed": "Error de conexión: {error}"
   }
 }

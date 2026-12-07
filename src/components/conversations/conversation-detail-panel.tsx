@@ -55,6 +55,8 @@ import { cn, copyTextToClipboard, randomUUID } from "@/lib/utils"
 import { buildQuotedMarkdown } from "@/lib/message-quote"
 import { useConnectionLifecycle } from "@/hooks/use-connection-lifecycle"
 import { useMessageQueue, type QueuedMessage } from "@/hooks/use-message-queue"
+import { InboundMessageCard } from "@/components/chat/inbound-message-card"
+import { useInboundPending } from "@/stores/inbound-queue-store"
 import { useTouchSelectionMenuGuard } from "@/hooks/use-touch-selection-menu-guard"
 import {
   MessageListView,
@@ -101,6 +103,7 @@ import {
   createChatDir,
   createConversation,
   getFolderConversation,
+  inboundQueueResolve,
   openSettingsWindow,
   type PromptRewindTarget,
 } from "@/lib/api"
@@ -2047,6 +2050,30 @@ const ConversationTabView = memo(function ConversationTabView({
   // in plan mode — revises and re-presents the plan. The send path queues the
   // prompt if the keep-planning turn is still winding down, then flushes when
   // idle (same optimistic-turn + re-queue dance as `handleAnswerQuestion`).
+  // External (AMQP) messages for this conversation. Approving takes the
+  // message from the backend (first answer wins) and hands its text to the
+  // send queue rather than to `handleSend`: the inbox outlives the agent's
+  // idle disconnect, and the queue is the one path that waits for a ready
+  // connection instead of dropping the message.
+  const inboundPending = useInboundPending(dbConversationId)
+  const handleResolveInbound = useCallback(
+    async (messageId: string, accept: boolean) => {
+      if (dbConversationId == null) return
+      const prompt = await inboundQueueResolve(
+        dbConversationId,
+        messageId,
+        accept
+      )
+      if (prompt) {
+        mqEnqueue(
+          { blocks: [{ type: "text", text: prompt }], displayText: prompt },
+          null
+        )
+      }
+    },
+    [dbConversationId, mqEnqueue]
+  )
+
   const handleAnswerPlanApproval = useCallback(
     (approvalId: string, answer: PlanApprovalAnswer) => {
       const result = acpActions.answerPlanApproval(tabId, approvalId, answer)
@@ -2731,6 +2758,17 @@ const ConversationTabView = memo(function ConversationTabView({
       pendingQuestion={conn.pendingQuestion}
       pendingAskQuestion={conn.pendingAskQuestion}
       pendingPlanApproval={conn.pendingPlanApproval}
+      inboundMessages={
+        inboundPending.length > 0 ? (
+          // Keyed so each message gets a card with fresh in-flight state.
+          <InboundMessageCard
+            key={inboundPending[0].id}
+            message={inboundPending[0]}
+            queued={inboundPending.length - 1}
+            onResolve={handleResolveInbound}
+          />
+        ) : undefined
+      }
       onFocus={handleFocus}
       onSend={handleSend}
       onCancel={handleCancel}

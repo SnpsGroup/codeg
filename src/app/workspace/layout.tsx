@@ -31,6 +31,7 @@ import {
   ConversationStatusEventBridge,
 } from "@/contexts/app-workspace-context"
 import { AssistantsSync } from "@/stores/assistants-store"
+import { InboundQueueSync } from "@/stores/inbound-queue-store"
 import { ConversationTagsSync } from "@/stores/conversation-tags-store"
 import { ConversationTagsManagerHost } from "@/components/conversations/conversation-tags-manager"
 import { TaskProvider } from "@/contexts/task-context"
@@ -1501,6 +1502,7 @@ function WorkspaceLayoutInner({ children }: { children: React.ReactNode }) {
                     summary instead. */}
                 <ConversationTagsSync />
                 <AssistantsSync />
+                <InboundQueueSync />
                 {/* The tag manager, opened from tag pickers, folder menus and
                     the sidebar's tag filter — all popovers or menus that
                     unmount as they close, so none can host it. */}

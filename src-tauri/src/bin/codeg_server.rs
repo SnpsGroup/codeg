@@ -429,6 +429,8 @@ async fn async_main(
         &feedback_config,
     )
     .await;
+    // Same for the inbound message queue switch.
+    codeg_lib::commands::inbound_queue::apply_persisted_inbound_queue_config(&state.db.conn).await;
     // Same for the ask-user-question enable flag.
     codeg_lib::commands::question::apply_persisted_question_config(
         &state.db.conn,

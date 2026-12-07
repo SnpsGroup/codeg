@@ -103,6 +103,9 @@ interface ConversationShellProps {
    *  the agent failed to load this session) without hijacking the message
    *  area above. Renders nothing when omitted. */
   composerBanner?: ReactNode
+  /** External (AMQP) messages awaiting the user's approval, rendered in the
+   *  dock like the other blocking cards. Renders nothing when omitted. */
+  inboundMessages?: ReactNode
   /** Optional read-only live-feedback notes list rendered just above the
    *  composer (see `FeedbackNotesDisplay`). Renders nothing when there are no
    *  notes for the current turn. */
@@ -199,6 +202,7 @@ export function ConversationShell({
   getSentHistory,
   hideInput = false,
   composerBanner,
+  inboundMessages,
   feedbackList,
   onAddFeedback,
   feedbackAddDisabled,
@@ -289,6 +293,12 @@ export function ConversationShell({
                 onAnswer={onAnswerPlanApproval}
               />
             </MarkdownImageProvider>
+          </div>
+        )}
+
+        {inboundMessages && (
+          <div className="mx-auto w-full chat-content-w px-4 pb-2">
+            {inboundMessages}
           </div>
         )}
 

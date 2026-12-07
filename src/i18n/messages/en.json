@@ -4495,7 +4495,7 @@
         "from": "External message from {sender}",
         "queued": "+{count} more",
         "hint": "Approving sends this text to the agent as your message.",
-        "wantsReply": "The sender asked for a reply. If you approve, the agent will be able to reply to them.",
+        "wantsReply": "The sender asked for a reply. If you approve, the agent can reply to them once.",
         "sanitized": "Hidden characters (invisible formatting or tag characters) were removed from this message. What you see is what the agent will receive.",
         "approve": "Approve",
         "reject": "Reject",

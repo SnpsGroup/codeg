@@ -4495,7 +4495,7 @@
         "from": "Mensaje externo de {sender}",
         "queued": "+{count} en cola",
         "hint": "Al aprobar, este texto se envía al agente como un mensaje tuyo.",
-        "wantsReply": "El remitente pidió una respuesta. Si apruebas, el agente podrá responderle.",
+        "wantsReply": "El remitente pidió una respuesta. Si apruebas, el agente podrá responderle una vez.",
         "sanitized": "Se eliminaron caracteres ocultos (caracteres de formato o etiquetas invisibles) de este mensaje. Lo que ves es lo que recibirá el agente.",
         "approve": "Aprobar",
         "reject": "Rechazar",

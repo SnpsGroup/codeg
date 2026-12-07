@@ -118,14 +118,17 @@ fn reply_target(raw: &RawDelivery) -> Result<Option<ReplyTarget>, &'static str> 
 }
 
 /// Characters that could make a card (or the prompt built from it) read
-/// differently from what the model receives: control characters other than
-/// newline/tab, every format (`Cf`) character — bidi overrides, zero-width
-/// characters including ZWJ, soft hyphen — the whole tag block (invisible
-/// "ASCII smuggling"), and the line/paragraph separators.
+/// differently from what the model receives, and are always removed: control
+/// characters other than newline/tab, every format (`Cf`) character except
+/// ZWNJ/ZWJ — bidi overrides, zero-width characters, soft hyphen — the whole
+/// tag block (invisible "ASCII smuggling"), the line/paragraph separators,
+/// the variation selectors no text needs, and the fillers that render blank.
+/// ZWNJ/ZWJ and U+FE00–FE0F are kept or removed by [`sanitize_text`], which
+/// sees their neighbours.
 fn is_hidden(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
-        // The `Cf` general category, as of Unicode 16.
+        // The `Cf` general category, as of Unicode 16, less U+200C/U+200D.
         '\u{00AD}'
         | '\u{0600}'..='\u{0605}'
         | '\u{061C}'
@@ -134,7 +137,8 @@ fn is_hidden(c: char) -> bool {
         | '\u{0890}'..='\u{0891}'
         | '\u{08E2}'
         | '\u{180E}'
-        | '\u{200B}'..='\u{200F}'
+        | '\u{200B}'
+        | '\u{200E}'..='\u{200F}'
         | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{206F}'
         | '\u{FEFF}'
@@ -147,20 +151,73 @@ fn is_hidden(c: char) -> bool {
         // Tag block, assigned or not.
         | '\u{E0000}'..='\u{E007F}'
         | '\u{2028}'
-        | '\u{2029}' => true,
+        | '\u{2029}'
+        // Variation selectors (`Mn`, not `Cf`) outside U+FE00–FE0F: the
+        // supplement and the Mongolian free variation selectors.
+        | '\u{E0100}'..='\u{E01EF}'
+        | '\u{180B}'..='\u{180D}'
+        | '\u{180F}'
+        // Combining grapheme joiner, Hangul fillers, Khmer inherent vowels:
+        // they render as nothing.
+        | '\u{034F}'
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{3164}'
+        | '\u{FFA0}'
+        | '\u{17B4}'
+        | '\u{17B5}' => true,
         c => c.is_control(),
     }
 }
 
-/// Drop every [`is_hidden`] character.
-pub fn sanitize_text(input: &str) -> String {
-    input.chars().filter(|&c| !is_hidden(c)).collect()
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
 }
 
-/// Whether [`sanitize_text`] removes anything a reader should be told about.
-/// Carriage returns are not: CRLF line endings are ordinary.
-fn hides_text(input: &str) -> bool {
-    input.chars().any(|c| c != '\r' && is_hidden(c))
+fn is_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}')
+}
+
+/// A character a reader sees on its own.
+fn is_visible(c: char) -> bool {
+    !c.is_whitespace() && !is_hidden(c) && !is_joiner(c) && !is_selector(c)
+}
+
+/// Remove what a reader cannot see, and say whether anything worth telling
+/// the reader about went (carriage returns do not count: CRLF line endings are
+/// ordinary).
+///
+/// Every [`is_hidden`] character goes. What legitimate text needs is kept,
+/// in the one shape it needs it in, so it cannot carry a hidden payload:
+///   * one variation selector U+FE00–FE0F directly after a visible character
+///     (emoji and text presentation); any further selector goes;
+///   * one ZWNJ/ZWJ between two visible characters (Persian and Indic words,
+///     emoji sequences, where the left one may carry its selector); runs and
+///     joiners at either end go.
+pub fn sanitize_text(input: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut removed = false;
+    // The previous input character, when it was kept.
+    let mut prev: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        let keep = if is_selector(c) {
+            prev.is_some_and(is_visible)
+        } else if is_joiner(c) {
+            prev.is_some_and(|p| is_visible(p) || is_selector(p))
+                && chars.peek().is_some_and(|&next| is_visible(next))
+        } else {
+            !is_hidden(c)
+        };
+        if keep {
+            out.push(c);
+            prev = Some(c);
+        } else {
+            removed |= c != '\r';
+            prev = None;
+        }
+    }
+    (out, removed)
 }
 
 /// The trust boundary: decide what one delivery is. Everything that is not
@@ -169,6 +226,7 @@ pub fn classify(raw: &RawDelivery) -> Classified {
     // Set by the publisher but verified by the broker against the connection's
     // authenticated user. Without it the sender is anonymous to us.
     let sender: String = sanitize_text(raw.user_id.unwrap_or_default())
+        .0
         .chars()
         .filter(|c| *c != '\n' && *c != '\t')
         .collect();
@@ -200,7 +258,7 @@ pub fn classify(raw: &RawDelivery) -> Classified {
     let Ok(body) = std::str::from_utf8(raw.body) else {
         return Classified::Reject("body is not UTF-8");
     };
-    let text = sanitize_text(body);
+    let (text, sanitized) = sanitize_text(body);
     if text.trim().is_empty() {
         return Classified::Reject("empty body");
     }
@@ -208,7 +266,7 @@ pub fn classify(raw: &RawDelivery) -> Classified {
         Ok(reply) => Classified::Message {
             sender,
             text,
-            sanitized: hides_text(body),
+            sanitized,
             reply,
         },
         Err(reason) => Classified::Reject(reason),
@@ -374,9 +432,80 @@ impl Mailbox {
         self.approved.remove(index)
     }
 
-    /// Put back an approval whose reply could not be sent, so it can be retried.
+    /// Put back an approval whose reply certainly was not sent, so it can be
+    /// retried.
     fn restore_reply_target(&mut self, approved: Approved) {
         push_capped(&mut self.approved, approved);
+    }
+}
+
+/// Why a publish did not end in a confirmed delivery.
+#[derive(Debug, PartialEq, Eq)]
+enum PublishError {
+    /// The broker certainly did not deliver the message.
+    NotSent(String),
+    /// The message may have been delivered: it may have left codeg, and the
+    /// broker's verdict never arrived (timeout, channel or connection error).
+    Unknown(String),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PublishError::NotSent(reason) | PublishError::Unknown(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Record how publishing a reply to `approved` ended, in the subscription the
+/// approval was taken from. `current` is the conversation's subscription now
+/// (address and mailbox); one with another address is a later subscription
+/// the approval does not belong to, and is left alone.
+///
+/// At most once: only a reply that certainly was not sent gets its approval
+/// back. When the outcome is unknown the approval stays spent and nothing is
+/// recorded as sent. Returns whether what clients see changed.
+fn settle_reply(
+    current: Option<(&str, &mut Mailbox)>,
+    taken_from: &str,
+    approved: Approved,
+    text: &str,
+    outcome: &Result<(), PublishError>,
+) -> bool {
+    let Some((_, mailbox)) = current.filter(|(address, _)| *address == taken_from) else {
+        return false;
+    };
+    match outcome {
+        Ok(()) => {
+            push_capped(
+                &mut mailbox.replies,
+                SentReply {
+                    message_id: approved.message_id,
+                    recipient: approved.sender,
+                    text: text.to_string(),
+                    sent_at: Utc::now(),
+                },
+            );
+            true
+        }
+        Err(PublishError::NotSent(_)) => {
+            mailbox.restore_reply_target(approved);
+            false
+        }
+        Err(PublishError::Unknown(_)) => false,
+    }
+}
+
+/// The error the agent sees for a reply that was not confirmed.
+fn reply_failure(err: &PublishError) -> AppCommandError {
+    match err {
+        PublishError::NotSent(reason) => {
+            AppCommandError::network(format!("could not send the reply: {reason}"))
+        }
+        PublishError::Unknown(reason) => AppCommandError::network(format!(
+            "delivery of the reply is unknown ({reason}): it may have reached the sender, \
+             so it must not be retried; the approval is used up"
+        )),
     }
 }
 
@@ -397,6 +526,13 @@ struct Subscription {
     address: String,
     discoverable: bool,
     channel: Channel,
+    /// Replies only, with publisher confirms. Kept apart from `channel`, whose
+    /// discovery answers would otherwise share its returns and confirms: lapin
+    /// pairs a returned message with the next ack in order.
+    reply_channel: Channel,
+    /// Held across a reply's publish and confirm: one reply in flight at a
+    /// time, for the same reason (the broker may ack several at once).
+    reply_lock: Arc<tokio::sync::Mutex<()>>,
     emitter: EventEmitter,
     consumer_task: Option<tokio::task::AbortHandle>,
     mailbox: Mailbox,
@@ -410,6 +546,9 @@ struct Inner {
     connection: tokio::sync::Mutex<Option<(String, Connection)>>,
     /// Never held across an await.
     subscriptions: Mutex<HashMap<i32, Subscription>>,
+    /// Conversations [`InboundQueueManager::unsubscribe`] has finished with.
+    #[cfg(test)]
+    unsubscribed: Mutex<Vec<i32>>,
 }
 
 #[derive(Clone, Default)]
@@ -494,17 +633,23 @@ fn reusable(current: Option<&(String, Connection)>, uri: &str) -> bool {
 }
 
 /// Open a channel on `conn` and set up `address` on it: the queue, the
-/// discovery binding when `discovery_exchange` is given, and the consumer.
-/// On failure nothing is left behind: the channel is closed and the queue
-/// deleted, best effort.
+/// discovery binding when `discovery_exchange` is given, and the consumer;
+/// then the subscription's reply channel. Returns the queue channel, the
+/// reply channel and the consumer. On failure nothing is left behind: the
+/// channel is closed and the queue deleted, best effort.
 async fn open_queue(
     conn: &Connection,
     address: &str,
     discovery_exchange: Option<&str>,
-) -> Result<(Channel, lapin::Consumer), AppCommandError> {
+) -> Result<(Channel, Channel, lapin::Consumer), AppCommandError> {
     let channel = broker("could not open a channel", conn.create_channel()).await?;
-    match declare_and_consume(&channel, address, discovery_exchange).await {
-        Ok(consumer) => Ok((channel, consumer)),
+    let opened = async {
+        let consumer = declare_and_consume(&channel, address, discovery_exchange).await?;
+        Ok::<_, AppCommandError>((open_reply_channel(conn).await?, consumer))
+    }
+    .await;
+    match opened {
+        Ok((replies, consumer)) => Ok((channel, replies, consumer)),
         Err(err) => {
             let _ = broker("close", channel.close(200, "OK".into())).await;
             // The failed call may have closed the channel already (a channel
@@ -523,6 +668,22 @@ async fn open_queue(
     }
 }
 
+/// A channel with publisher confirms, for a subscription's replies; closed
+/// again when confirms cannot be enabled.
+async fn open_reply_channel(conn: &Connection) -> Result<Channel, AppCommandError> {
+    let channel = broker("could not open the reply channel", conn.create_channel()).await?;
+    if let Err(err) = broker(
+        "could not enable publisher confirms",
+        channel.confirm_select(ConfirmSelectOptions::default()),
+    )
+    .await
+    {
+        let _ = broker("close", channel.close(200, "OK".into())).await;
+        return Err(err);
+    }
+    Ok(channel)
+}
+
 async fn declare_and_consume(
     channel: &Channel,
     address: &str,
@@ -533,8 +694,8 @@ async fn declare_and_consume(
         channel.basic_qos(PREFETCH, BasicQosOptions::default()),
     )
     .await?;
-    // Replies go out on this channel; confirms are how we learn that the
-    // broker took one (lapin re-enables them after a recovery).
+    // Discovery answers go out on this channel; confirms are how we learn
+    // that the broker took one (lapin re-enables them after a recovery).
     broker(
         "could not enable publisher confirms",
         channel.confirm_select(ConfirmSelectOptions::default()),
@@ -646,23 +807,41 @@ impl InboundQueueManager {
     }
 
     /// Create the conversation's queue and start consuming. Idempotent: a
-    /// conversation that is already subscribed keeps its address.
+    /// conversation that is already subscribed on a usable connection keeps
+    /// its address.
+    ///
+    /// `prepare` yields the broker URI and the discovery snapshot. It runs
+    /// once the connection lock is held, so what it checks (the settings, that
+    /// the conversation still exists) cannot change before the queue is
+    /// declared without the change's own unsubscribe queueing behind this
+    /// call; an error from it ends the subscribe with nothing created.
     pub async fn subscribe(
         &self,
-        broker_uri: &str,
         conversation_id: i32,
         discoverable: bool,
-        info: DiscoveryInfo,
         emitter: &EventEmitter,
+        prepare: impl Future<Output = Result<(String, DiscoveryInfo), AppCommandError>>,
     ) -> Result<InboundSubscription, AppCommandError> {
         let mut connection = self.inner.connection.lock().await;
-        if let Some(sub) = self.lock().get(&conversation_id) {
-            return Ok(Self::view(conversation_id, sub));
-        }
-        if !reusable(connection.as_ref(), broker_uri) {
+        let (broker_uri, info) = prepare.await?;
+        let broker_uri = broker_uri.as_str();
+        let reuse = reusable(connection.as_ref(), broker_uri);
+        if reuse {
+            if let Some(sub) = self.lock().get(&conversation_id) {
+                return Ok(Self::view(conversation_id, sub));
+            }
+        } else {
             // A different broker or user (the settings changed since the
-            // connection was opened) gets a connection of its own. What still
-            // runs on the old one ends with it.
+            // connection was opened), or a dead connection, gets a connection
+            // of its own. The subscriptions on the old one end with it, now,
+            // so none is handed out again with an address that is gone.
+            let ended: Vec<(i32, Subscription)> = self.lock().drain().collect();
+            for (id, sub) in &ended {
+                if let Some(task) = &sub.consumer_task {
+                    task.abort();
+                }
+                self.notify(&sub.emitter, *id);
+            }
             if let Some((_, old)) = connection.take() {
                 let _ = broker("close", old.close(200, "OK".into())).await;
             }
@@ -671,7 +850,7 @@ impl InboundQueueManager {
         let (_, conn) = connection.as_ref().expect("connection was just ensured");
 
         let address = new_address();
-        let (channel, consumer) =
+        let (channel, reply_channel, consumer) =
             open_queue(conn, &address, discoverable.then_some(DISCOVERY_EXCHANGE)).await?;
 
         let view = {
@@ -680,6 +859,8 @@ impl InboundQueueManager {
                 address: address.clone(),
                 discoverable,
                 channel: channel.clone(),
+                reply_channel,
+                reply_lock: Arc::default(),
                 emitter: emitter.clone(),
                 consumer_task: None,
                 mailbox: Mailbox::default(),
@@ -855,7 +1036,7 @@ impl InboundQueueManager {
         if text.len() > MAX_BODY_BYTES {
             return Err(AppCommandError::invalid_input("reply text is too large"));
         }
-        let (channel, approved) = {
+        let (reply_channel, reply_lock, address, approved) = {
             let mut subs = self.lock();
             let sub = subs.get_mut(&conversation_id).ok_or_else(|| {
                 AppCommandError::not_found("this conversation has no external inbox")
@@ -866,40 +1047,37 @@ impl InboundQueueManager {
                      (each approved message can be answered once)",
                 )
             })?;
-            (sub.channel.clone(), approved)
+            (
+                sub.reply_channel.clone(),
+                sub.reply_lock.clone(),
+                sub.address.clone(),
+                approved,
+            )
         };
         let properties = BasicProperties::default()
             .with_content_type("text/plain".into())
             .with_type(KIND_REPLY.into());
-        if let Err(err) = publish(&channel, &approved.target, text.as_bytes(), properties).await {
-            tracing::warn!(conversation_id, %err, "inbound queue: reply not delivered");
-            if let Some(sub) = self.lock().get_mut(&conversation_id) {
-                sub.mailbox.restore_reply_target(approved);
-            }
-            return Err(AppCommandError::network(format!(
-                "could not send the reply: {err}"
-            )));
+        let outcome = {
+            let _one_at_a_time = reply_lock.lock().await;
+            publish(&reply_channel, &approved.target, text.as_bytes(), properties).await
+        };
+        if let Err(err) = &outcome {
+            tracing::warn!(conversation_id, %err, "inbound queue: reply not confirmed");
         }
 
         let emitter = {
             let mut subs = self.lock();
-            subs.get_mut(&conversation_id).map(|sub| {
-                push_capped(
-                    &mut sub.mailbox.replies,
-                    SentReply {
-                        message_id: message_id.to_string(),
-                        recipient: approved.sender,
-                        text: text.to_string(),
-                        sent_at: Utc::now(),
-                    },
-                );
-                sub.emitter.clone()
-            })
+            let sub = subs.get_mut(&conversation_id);
+            let emitter = sub.as_ref().map(|s| s.emitter.clone());
+            let current = sub.map(|s| (s.address.as_str(), &mut s.mailbox));
+            settle_reply(current, &address, approved, text, &outcome)
+                .then_some(emitter)
+                .flatten()
         };
         if let Some(emitter) = emitter {
             self.notify(&emitter, conversation_id);
         }
-        Ok(())
+        outcome.map_err(|err| reply_failure(&err))
     }
 
     /// End a conversation's subscription and delete its queue. A no-op when
@@ -924,6 +1102,7 @@ impl InboundQueueManager {
             )
             .await;
             let _ = broker("close", sub.channel.close(200, "OK".into())).await;
+            let _ = broker("close", sub.reply_channel.close(200, "OK".into())).await;
             self.notify(&sub.emitter, conversation_id);
         }
         if none_left {
@@ -931,6 +1110,12 @@ impl InboundQueueManager {
                 let _ = broker("close", conn.close(200, "OK".into())).await;
             }
         }
+        #[cfg(test)]
+        self.inner
+            .unsubscribed
+            .lock()
+            .unwrap()
+            .push(conversation_id);
     }
 
     /// [`unsubscribe`](Self::unsubscribe) without waiting for the broker, for
@@ -991,48 +1176,73 @@ pub(crate) fn take_scheduled_for_test() -> Vec<i32> {
 
 /// Publish to `target` and wait until the broker has taken the message: it
 /// must be routed to a queue (`mandatory`) and confirmed. A `reply_to` queue
-/// that no longer exists is a failure, not a silent drop.
+/// that no longer exists is a failure, not a silent drop. `channel` must be in
+/// confirm mode, and nothing else may publish on it meanwhile.
+///
+/// Only what happens before the message is handed to lapin, and a verdict
+/// from the broker, are certain; a publish or confirm that fails or times out
+/// may still have delivered it.
 async fn publish(
     channel: &Channel,
     target: &ReplyTarget,
     body: &[u8],
     properties: BasicProperties,
-) -> Result<(), String> {
+) -> Result<(), PublishError> {
+    // A confirm still outstanding from an earlier publish (one that timed
+    // out) would be credited to this one: lapin hands returned messages to
+    // acks in order. Settle it first; until then nothing is sent.
+    broker(
+        "an earlier publish is still unconfirmed",
+        channel.wait_for_confirms(),
+    )
+    .await
+    .map_err(|e| PublishError::NotSent(e.message))?;
+    if !channel.status().connected() {
+        return Err(PublishError::NotSent("the channel is not open".into()));
+    }
     let properties = match &target.correlation_id {
         Some(id) => properties.with_correlation_id(id.as_str().into()),
         None => properties,
     };
-    let confirmation = broker("publish", async {
-        channel
-            .basic_publish(
-                "".into(),
-                target.reply_to.as_str().into(),
-                BasicPublishOptions {
-                    mandatory: true,
-                    ..Default::default()
-                },
-                body,
-                properties,
-            )
-            .await?
-            .await
-    })
+    let confirm = broker(
+        "publish",
+        channel.basic_publish(
+            "".into(),
+            target.reply_to.as_str().into(),
+            BasicPublishOptions {
+                mandatory: true,
+                ..Default::default()
+            },
+            body,
+            properties,
+        ),
+    )
     .await
-    .map_err(|e| e.message)?;
+    .map_err(|e| PublishError::Unknown(e.message))?;
+    let confirmation = broker("confirm", confirm)
+        .await
+        .map_err(|e| PublishError::Unknown(e.message))?;
     check_confirmation(confirmation)
 }
 
-/// Only an ack with nothing returned means the message reached a queue.
-fn check_confirmation(confirmation: Confirmation) -> Result<(), String> {
+/// Only an ack with nothing returned means the message reached a queue. A
+/// return or a nack means it did not. `NotRequested` means the channel was
+/// not in confirm mode when the message went out (after a recovery, say), so
+/// it may have been delivered.
+fn check_confirmation(confirmation: Confirmation) -> Result<(), PublishError> {
     match confirmation {
         Confirmation::Ack(None) => Ok(()),
-        Confirmation::Ack(Some(returned)) | Confirmation::Nack(Some(returned)) => Err(format!(
-            "the broker could not route it ({} {})",
-            returned.reply_code,
-            returned.reply_text.as_str()
+        Confirmation::Ack(Some(returned)) | Confirmation::Nack(Some(returned)) => {
+            Err(PublishError::NotSent(format!(
+                "the broker could not route it ({} {})",
+                returned.reply_code,
+                returned.reply_text.as_str()
+            )))
+        }
+        Confirmation::Nack(None) => Err(PublishError::NotSent("the broker refused it".into())),
+        Confirmation::NotRequested => Err(PublishError::Unknown(
+            "the broker was not asked to confirm it".into(),
         )),
-        Confirmation::Nack(None) => Err("the broker refused it".into()),
-        Confirmation::NotRequested => Err("the broker did not confirm it".into()),
     }
 }
 
@@ -1139,9 +1349,9 @@ mod tests {
     #[test]
     fn strips_every_invisible_format_character() {
         // "Hi" followed by tag characters spelling "AB", then a payload
-        // hidden behind a soft hyphen, ZWJ, ZWNJ, Mongolian vowel separator,
-        // line/paragraph separators and the remaining tag block.
-        let smuggled = "Hi\u{E0001}\u{E0041}\u{E0042}\u{E007F}\u{E0000} a\u{00AD}b\u{200D}c\u{200C}d\u{180E}e\u{2028}f\u{2029}g\u{2065}\u{FFF9}\u{110BD}\u{1D173}";
+        // hidden behind a soft hyphen, a ZWJ+ZWNJ run, a ZWSP, Mongolian vowel
+        // separator, line/paragraph separators and the remaining tag block.
+        let smuggled = "Hi\u{E0001}\u{E0041}\u{E0042}\u{E007F}\u{E0000} a\u{00AD}b\u{200D}\u{200C}c\u{200B}d\u{180E}e\u{2028}f\u{2029}g\u{2065}\u{FFF9}\u{110BD}\u{1D173}";
         let Classified::Message {
             text, sanitized, ..
         } = classify(&plain(smuggled.as_bytes()))
@@ -1150,7 +1360,7 @@ mod tests {
         };
         assert_eq!(text, "Hi abcdefg");
         assert!(sanitized);
-        assert_eq!(sanitize_text("\u{E0041}\u{00AD}"), "");
+        assert_eq!(sanitize_text("\u{E0041}\u{00AD}"), (String::new(), true));
         // A body made only of hidden characters is empty.
         assert_eq!(
             classify(&plain("\u{E0041}\u{E0042}\u{2028}".as_bytes())),
@@ -1170,11 +1380,204 @@ mod tests {
         assert!(!sanitized, "CRLF line endings are not hidden text");
     }
 
+    /// Each class of invisible character that is not `Cf` is removed, and the
+    /// card says so.
+    #[test]
+    fn strips_invisible_marks_that_are_not_format_characters() {
+        for hidden in [
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{180B}',
+            '\u{180C}',
+            '\u{180D}',
+            '\u{180F}',
+            '\u{034F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+            '\u{17B4}',
+            '\u{17B5}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("a{hidden}b")),
+                ("ab".to_string(), true),
+                "U+{:04X}",
+                hidden as u32
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_one_variation_selector_after_a_visible_character() {
+        // Emoji presentation is ordinary text.
+        assert_eq!(sanitize_text("ok ❤\u{FE0F}"), ("ok ❤\u{FE0F}".into(), false));
+        assert_eq!(sanitize_text("☺\u{FE0E}"), ("☺\u{FE0E}".into(), false));
+        // A run after a visible character keeps only the first FE0x; the
+        // supplement goes whatever its position.
+        assert_eq!(
+            sanitize_text("a\u{FE01}\u{FE02}\u{FE0F}\u{E0100}\u{E01EF}b"),
+            ("a\u{FE01}b".into(), true)
+        );
+        assert_eq!(
+            sanitize_text("a\u{E0100}\u{FE0F}b"),
+            ("ab".into(), true),
+            "a selector behind a removed one does not follow a visible character"
+        );
+        // Not after something visible: at the start, after whitespace.
+        assert_eq!(sanitize_text("\u{FE0F}a"), ("a".into(), true));
+        assert_eq!(sanitize_text("a \u{FE0F}"), ("a ".into(), true));
+    }
+
+    #[test]
+    fn keeps_a_single_joiner_between_visible_characters() {
+        for word in [
+            // Family emoji: ZWJ sequence.
+            "👨\u{200D}👩\u{200D}👧",
+            // Heart on fire: the joiner follows a presentation selector.
+            "❤\u{FE0F}\u{200D}🔥",
+            // Persian "mikhaham", with its ZWNJ.
+            "می\u{200C}خواهم",
+        ] {
+            assert_eq!(sanitize_text(word), (word.to_string(), false), "{word}");
+            let Classified::Message {
+                text, sanitized, ..
+            } = classify(&plain(word.as_bytes()))
+            else {
+                panic!("expected a message");
+            };
+            assert_eq!(text, word);
+            assert!(!sanitized, "{word}");
+        }
+        for (input, kept) in [
+            ("a\u{200D}\u{200D}b", "ab"),
+            ("a\u{200C}\u{200D}\u{200C}b", "ab"),
+            ("\u{200D}ab", "ab"),
+            ("ab\u{200C}", "ab"),
+            ("a \u{200D}b", "a b"),
+            ("a\u{200D} b", "a b"),
+            ("a\u{200B}\u{200D}b", "ab"),
+        ] {
+            assert_eq!(sanitize_text(input), (kept.to_string(), true), "{input:?}");
+        }
+    }
+
+    fn returned(reply_code: u16) -> lapin::message::BasicReturnMessage {
+        lapin::message::BasicReturnMessage {
+            delivery: lapin::message::Delivery::mock(
+                0,
+                "".into(),
+                "gone".into(),
+                false,
+                b"hi".to_vec(),
+            ),
+            reply_code,
+            reply_text: "NO_ROUTE".into(),
+        }
+    }
+
     #[test]
     fn only_an_unreturned_ack_counts_as_delivered() {
-        assert!(check_confirmation(Confirmation::Ack(None)).is_ok());
-        assert!(check_confirmation(Confirmation::Nack(None)).is_err());
-        assert!(check_confirmation(Confirmation::NotRequested).is_err());
+        assert_eq!(check_confirmation(Confirmation::Ack(None)), Ok(()));
+        for confirmation in [
+            Confirmation::Ack(Some(returned(312))),
+            Confirmation::Nack(Some(returned(312))),
+        ] {
+            assert_eq!(
+                check_confirmation(confirmation),
+                Err(PublishError::NotSent(
+                    "the broker could not route it (312 NO_ROUTE)".into()
+                ))
+            );
+        }
+        assert!(matches!(
+            check_confirmation(Confirmation::Nack(None)),
+            Err(PublishError::NotSent(_))
+        ));
+        // Sent without confirm mode: it may have arrived.
+        assert!(matches!(
+            check_confirmation(Confirmation::NotRequested),
+            Err(PublishError::Unknown(_))
+        ));
+    }
+
+    fn approved_in(mailbox: &mut Mailbox, id: &str) -> Approved {
+        mailbox.pending.push(pending(id, Some("sender.q")));
+        mailbox.resolve(id, true).unwrap();
+        mailbox.take_reply_target(id).unwrap()
+    }
+
+    /// At most once: only a reply that certainly was not sent can be retried.
+    #[test]
+    fn an_unconfirmed_reply_is_never_retried() {
+        let mut mailbox = Mailbox::default();
+        let approved = approved_in(&mut mailbox, "m1");
+        let unknown = Err(PublishError::Unknown("did not answer".into()));
+        assert!(!settle_reply(
+            Some(("codeg.s.1", &mut mailbox)),
+            "codeg.s.1",
+            approved,
+            "hi",
+            &unknown
+        ));
+        assert!(mailbox.take_reply_target("m1").is_none(), "approval spent");
+        assert!(mailbox.replies.is_empty(), "not recorded as sent");
+        let err = reply_failure(&PublishError::Unknown("did not answer".into()));
+        assert!(err.message.contains("unknown"), "{err}");
+        assert!(err.message.contains("must not be retried"), "{err}");
+
+        let approved = approved_in(&mut mailbox, "m2");
+        let not_sent = Err(PublishError::NotSent("NO_ROUTE".into()));
+        settle_reply(
+            Some(("codeg.s.1", &mut mailbox)),
+            "codeg.s.1",
+            approved,
+            "hi",
+            &not_sent,
+        );
+        assert!(mailbox.take_reply_target("m2").is_some(), "approval back");
+        assert!(mailbox.replies.is_empty());
+
+        let approved = approved_in(&mut mailbox, "m3");
+        assert!(settle_reply(
+            Some(("codeg.s.1", &mut mailbox)),
+            "codeg.s.1",
+            approved,
+            "hi",
+            &Ok(())
+        ));
+        assert_eq!(mailbox.replies.len(), 1);
+        assert_eq!(mailbox.replies[0].message_id, "m3");
+        assert!(mailbox.take_reply_target("m3").is_none());
+    }
+
+    /// An approval belongs to the subscription it was given in: a later one
+    /// of the same conversation (re-subscribed meanwhile) neither gets it back
+    /// nor records the reply.
+    #[test]
+    fn a_reply_settles_only_in_the_subscription_it_came_from() {
+        let mut old = Mailbox::default();
+        let mut later = Mailbox::default();
+        for outcome in [Ok(()), Err(PublishError::NotSent("NO_ROUTE".into()))] {
+            let approved = approved_in(&mut old, "m1");
+            assert!(!settle_reply(
+                Some(("codeg.s.later", &mut later)),
+                "codeg.s.old",
+                approved,
+                "hi",
+                &outcome
+            ));
+            assert!(later.take_reply_target("m1").is_none());
+            assert!(later.replies.is_empty());
+        }
+        let approved = approved_in(&mut old, "m1");
+        assert!(!settle_reply(
+            None,
+            "codeg.s.old",
+            approved,
+            "hi",
+            &Err(PublishError::NotSent("x".into()))
+        ));
     }
 
     #[test]
@@ -1329,7 +1732,7 @@ mod tests {
             agent_type: "claude_code".into(),
         };
         let sub = manager
-            .subscribe(&uri, 7, true, info, &EventEmitter::Noop)
+            .subscribe(7, true, &EventEmitter::Noop, async { Ok((uri.clone(), info)) })
             .await
             .unwrap();
         assert!(sub.address.starts_with(ADDRESS_PREFIX));
@@ -1508,7 +1911,7 @@ mod tests {
     /// Closing a conversation must not wait on the broker: an unsubscribed
     /// conversation costs nothing, and a busy manager (a subscribe stuck on a
     /// stalled broker) gets the unsubscribe queued behind it, not awaited.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unsubscribing_in_the_background_never_waits_for_the_broker() {
         let manager = InboundQueueManager::new();
         take_scheduled_for_test();
@@ -1518,15 +1921,59 @@ mod tests {
         let stalled = manager.stall_for_test().await;
         manager.unsubscribe_in_background(2);
         assert_eq!(take_scheduled_for_test(), vec![2]);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            manager.inner.unsubscribed.lock().unwrap().is_empty(),
+            "the unsubscribe waits behind the stalled call"
+        );
         drop(stalled);
-        // Once the broker side frees up, the queued unsubscribe runs.
+        // Once the broker side frees up, the queued unsubscribe runs to the end.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while manager.inner.connection.try_lock().is_err() {
-                tokio::task::yield_now().await;
+            while manager.inner.unsubscribed.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap();
+        .expect("the queued unsubscribe never ran");
+        assert_eq!(*manager.inner.unsubscribed.lock().unwrap(), vec![2]);
+        assert!(!manager.is_subscribed(2));
+    }
+
+    /// What a subscribe checks (settings, that the conversation still exists)
+    /// is read only once the connection lock is held, and a failed check
+    /// creates nothing. A delete racing the subscribe either lands first and
+    /// fails the check, or finds the lock busy and queues its unsubscribe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_subscribe_checks_under_the_connection_lock() {
+        let manager = InboundQueueManager::new();
+        let checked = Arc::new(AtomicBool::new(false));
+        let stalled = manager.stall_for_test().await;
+        let subscribe = tokio::spawn({
+            let (manager, checked) = (manager.clone(), checked.clone());
+            async move {
+                manager
+                    .subscribe(1, false, &EventEmitter::Noop, async move {
+                        checked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Err(AppCommandError::not_found("conversation not found"))
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !checked.load(std::sync::atomic::Ordering::SeqCst),
+            "checked before the lock was held"
+        );
+        drop(stalled);
+        let err = tokio::time::timeout(Duration::from_secs(2), subscribe)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(err.message.contains("conversation not found"), "{err}");
+        assert!(manager.list().is_empty());
+        assert!(manager.inner.connection.lock().await.is_none(), "no connection opened");
     }
 
     fn amqp_url() -> String {
@@ -1575,14 +2022,40 @@ mod tests {
             folder: None,
             agent_type: "codex".into(),
         };
-        manager
-            .subscribe(&first, 1, false, info(), &EventEmitter::Noop)
+        let on_first = manager
+            .subscribe(1, false, &EventEmitter::Noop, async {
+                Ok((first.clone(), info()))
+            })
             .await
             .unwrap();
         manager
-            .subscribe(&second, 2, false, info(), &EventEmitter::Noop)
+            .subscribe(2, false, &EventEmitter::Noop, async {
+                Ok((second.clone(), info()))
+            })
             .await
             .unwrap();
+        // The first subscription ended with its connection; subscribing it
+        // again gives it a live address, not the dead one.
+        assert_eq!(
+            manager.list().iter().map(|s| s.conversation_id).collect::<Vec<_>>(),
+            vec![2]
+        );
+        let again = manager
+            .subscribe(1, false, &EventEmitter::Noop, async {
+                Ok((second.clone(), info()))
+            })
+            .await
+            .unwrap();
+        assert_ne!(again.address, on_first.address);
+        // A background unsubscribe of a live subscription runs to the end.
+        manager.unsubscribe_in_background(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.is_subscribed(1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the background unsubscribe never ran");
         let current = manager
             .inner
             .connection

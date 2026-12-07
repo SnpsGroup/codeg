@@ -20,6 +20,15 @@ use crate::web::event_bridge::{emit_event, EventEmitter};
 pub const KEY_INBOUND_QUEUE_SETTINGS: &str = "inbound_queue.settings";
 const PASSWORD_SECRET: &str = "inbound-queue-password";
 
+/// The settings and the password live in two stores and are written in two
+/// steps. Every save holds this lock from the first write until the old
+/// subscriptions are ended, and every reader that uses them together holds it
+/// while reading — a subscribe until its queue exists — so none sees the
+/// settings of before a save with the password of after, and no subscription
+/// made with the old settings outlives a save.
+// ponytail: one process-wide lock; saves and subscribes are rare and short.
+static SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct InboundQueueSettings {
@@ -72,6 +81,30 @@ fn resolve_password(
         .ok_or_else(|| AppCommandError::configuration_missing("broker password is not set"))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SecretChange {
+    Store(String),
+    Delete,
+    Keep,
+}
+
+/// What a save does to the stored password. A supplied one replaces it. The
+/// stored one belongs to the broker and user it was saved with and must not
+/// follow a new URL or username, so it is deleted then — whether or not one
+/// seems to be stored: a secret store that fails to read would otherwise look
+/// empty and keep it, and deleting a missing one is a no-op.
+fn secret_change(
+    persisted: &InboundQueueSettings,
+    desired: &InboundQueueSettings,
+    password: Option<String>,
+) -> SecretChange {
+    match password.filter(|p| !p.is_empty()) {
+        Some(password) => SecretChange::Store(password),
+        None if !same_broker(persisted, desired) => SecretChange::Delete,
+        None => SecretChange::Keep,
+    }
+}
+
 /// Persist, then end every live subscription: they belong to the broker (or
 /// the user) that was configured before.
 pub async fn set_inbound_queue_settings_core(
@@ -87,22 +120,29 @@ pub async fn set_inbound_queue_settings_core(
         build_broker_uri(&desired.url, &desired.username, "")
             .map_err(AppCommandError::invalid_input)?;
     }
+    let _saving = SETTINGS_LOCK.lock().await;
     let persisted = load_inbound_queue_settings(conn).await;
-    if let Some(password) = password.filter(|p| !p.is_empty()) {
-        keyring_store::set_secret(PASSWORD_SECRET, &password)
-            .map_err(AppCommandError::configuration_invalid)?;
-    } else if persisted.has_password && !same_broker(&persisted, &desired) {
-        // The stored password belongs to the broker and user it was saved
-        // with; it must not follow a new URL or username.
-        keyring_store::delete_secret(PASSWORD_SECRET)
-            .map_err(AppCommandError::configuration_invalid)?;
+    let change = secret_change(&persisted, &desired, password);
+    match &change {
+        SecretChange::Store(password) => keyring_store::set_secret(PASSWORD_SECRET, password)
+            .map_err(AppCommandError::configuration_invalid)?,
+        SecretChange::Delete => keyring_store::delete_secret(PASSWORD_SECRET)
+            .map_err(AppCommandError::configuration_invalid)?,
+        SecretChange::Keep => {}
     }
     desired.has_password = false;
     let raw = serde_json::to_string(&desired)
         .map_err(|e| AppCommandError::invalid_input(e.to_string()))?;
-    app_metadata_service::upsert_value(conn, KEY_INBOUND_QUEUE_SETTINGS, &raw)
-        .await
-        .map_err(AppCommandError::from)?;
+    if let Err(err) = app_metadata_service::upsert_value(conn, KEY_INBOUND_QUEUE_SETTINGS, &raw).await
+    {
+        // The new password must not stay behind with the old URL and user.
+        if matches!(change, SecretChange::Store(_)) {
+            if let Err(cleanup) = keyring_store::delete_secret(PASSWORD_SECRET) {
+                tracing::warn!(%cleanup, "inbound queue: could not withdraw the new password");
+            }
+        }
+        return Err(AppCommandError::from(err));
+    }
     crate::inbound_queue::set_enabled(desired.enabled);
     manager().shutdown().await;
     emit_event(
@@ -120,10 +160,13 @@ pub async fn test_inbound_queue_connection_core(
     settings: InboundQueueSettings,
     password: Option<String>,
 ) -> Result<(), AppCommandError> {
-    let persisted = load_inbound_queue_settings(conn).await;
-    let password = resolve_password(password, same_broker(&persisted, &settings))?;
-    let uri = build_broker_uri(&settings.url, settings.username.trim(), &password)
-        .map_err(AppCommandError::invalid_input)?;
+    let uri = {
+        let _reading = SETTINGS_LOCK.lock().await;
+        let persisted = load_inbound_queue_settings(conn).await;
+        let password = resolve_password(password, same_broker(&persisted, &settings))?;
+        build_broker_uri(&settings.url, settings.username.trim(), &password)
+            .map_err(AppCommandError::invalid_input)?
+    };
     crate::inbound_queue::test_connection(&uri).await
 }
 
@@ -133,40 +176,42 @@ pub async fn inbound_queue_subscribe_core(
     conversation_id: i32,
     discoverable: bool,
 ) -> Result<InboundSubscription, AppCommandError> {
-    let settings = load_inbound_queue_settings(conn).await;
-    if !settings.enabled {
-        return Err(AppCommandError::configuration_missing(
-            "the message queue is not enabled in settings",
-        ));
-    }
-    // Only a live conversation can have an inbox.
-    let conversation = conversation_service::get_by_id(conn, conversation_id)
-        .await
-        .map_err(|_| AppCommandError::not_found("conversation not found"))?;
-    let folder = folder_service::get_folder_by_id(conn, conversation.folder_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|f| f.name);
-    let agent_type = serde_json::to_value(conversation.agent_type)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let password = resolve_password(None, true)?;
-    let uri = build_broker_uri(&settings.url, &settings.username, &password)
-        .map_err(AppCommandError::configuration_invalid)?;
-    manager()
-        .subscribe(
-            &uri,
-            conversation_id,
-            discoverable,
+    let _reading = SETTINGS_LOCK.lock().await;
+    // Checked under the manager's connection lock: see `subscribe`.
+    let prepare = async {
+        let settings = load_inbound_queue_settings(conn).await;
+        if !settings.enabled {
+            return Err(AppCommandError::configuration_missing(
+                "the message queue is not enabled in settings",
+            ));
+        }
+        // Only a live conversation can have an inbox.
+        let conversation = conversation_service::get_by_id(conn, conversation_id)
+            .await
+            .map_err(|_| AppCommandError::not_found("conversation not found"))?;
+        let folder = folder_service::get_folder_by_id(conn, conversation.folder_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|f| f.name);
+        let agent_type = serde_json::to_value(conversation.agent_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let password = resolve_password(None, true)?;
+        let uri = build_broker_uri(&settings.url, &settings.username, &password)
+            .map_err(AppCommandError::configuration_invalid)?;
+        Ok((
+            uri,
             DiscoveryInfo {
                 title: conversation.title,
                 folder,
                 agent_type,
             },
-            emitter,
-        )
+        ))
+    };
+    manager()
+        .subscribe(conversation_id, discoverable, emitter, prepare)
         .await
 }
 
@@ -331,6 +376,104 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("enter the broker password"), "{err}");
         }
+    }
+
+    /// Saving another URL or user without a password deletes the stored one,
+    /// even when the secret store could not say whether one exists
+    /// (`has_password` false).
+    #[test]
+    fn a_new_broker_or_user_deletes_the_stored_password() {
+        let saved = broker("amqps://mq.example.com:5671/prod", "codeg");
+        assert!(!saved.has_password);
+        for other in [
+            broker("amqps://attacker.example:5671", "codeg"),
+            broker("amqps://mq.example.com:5671/prod", "admin"),
+        ] {
+            assert_eq!(secret_change(&saved, &other, None), SecretChange::Delete);
+            assert_eq!(
+                secret_change(&saved, &other, Some(String::new())),
+                SecretChange::Delete
+            );
+            assert_eq!(
+                secret_change(&saved, &other, Some("pw".into())),
+                SecretChange::Store("pw".into())
+            );
+        }
+        let same = broker(" amqps://mq.example.com:5671/prod ", "codeg");
+        assert_eq!(secret_change(&saved, &same, None), SecretChange::Keep);
+        assert_eq!(
+            secret_change(&saved, &same, Some("new".into())),
+            SecretChange::Store("new".into())
+        );
+    }
+
+    async fn persist(conn: &DatabaseConnection, settings: &InboundQueueSettings) {
+        app_metadata_service::upsert_value(
+            conn,
+            KEY_INBOUND_QUEUE_SETTINGS,
+            &serde_json::to_string(settings).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A save cannot land between a subscribe's reading of the settings and
+    /// the subscription it makes with them: it waits for the subscribe, which
+    /// therefore works with the settings of before the save throughout, and
+    /// whose subscription the save then ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_waits_for_a_subscribe_in_flight() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let before = broker("amqp://localhost:5672", "codeg");
+        persist(&db.conn, &before).await;
+        // The broker is stalled: the subscribe holds the settings while it
+        // waits for the connection.
+        let stalled = manager().stall_for_test().await;
+        let subscribe = tokio::spawn({
+            let conn = db.conn.clone();
+            async move { inbound_queue_subscribe_core(&conn, &EventEmitter::Noop, -7, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Same URL and user, so the stored password is not touched.
+        let save = tokio::spawn({
+            let conn = db.conn.clone();
+            let after = InboundQueueSettings {
+                enabled: false,
+                ..before.clone()
+            };
+            async move { set_inbound_queue_settings_core(&conn, &EventEmitter::Noop, after, None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!save.is_finished(), "the save went ahead of the subscribe");
+        assert!(load_inbound_queue_settings(&db.conn).await.enabled);
+        drop(stalled);
+
+        let err = subscribe.await.unwrap().unwrap_err();
+        // It read the settings of before the save (still enabled) and got as
+        // far as the conversation.
+        assert!(err.to_string().contains("conversation not found"), "{err}");
+        save.await.unwrap().unwrap();
+        assert!(!load_inbound_queue_settings(&db.conn).await.enabled);
+    }
+
+    /// A deleted conversation gets no inbox.
+    #[tokio::test]
+    async fn a_deleted_conversation_cannot_subscribe() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        persist(&db.conn, &broker("amqp://localhost:5672", "codeg")).await;
+        let folder = crate::db::test_helpers::seed_folder(&db, "/tmp/codeg-inbound-deleted").await;
+        let id = crate::db::test_helpers::seed_conversation(
+            &db,
+            folder,
+            crate::models::agent::AgentType::Codex,
+        )
+        .await;
+        conversation_service::soft_delete(&db.conn, id).await.unwrap();
+        let err = inbound_queue_subscribe_core(&db.conn, &EventEmitter::Noop, id, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("conversation not found"), "{err}");
+        assert!(!manager().is_subscribed(id));
     }
 
     #[tokio::test]

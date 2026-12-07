@@ -4495,7 +4495,7 @@
         "from": "Message externe de {sender}",
         "queued": "+{count} en attente",
         "hint": "Approuver envoie ce texte à l’agent comme un message de votre part.",
-        "wantsReply": "L’expéditeur a demandé une réponse. Si vous approuvez, l’agent pourra lui répondre.",
+        "wantsReply": "L’expéditeur a demandé une réponse. Si vous approuvez, l’agent pourra lui répondre une fois.",
         "sanitized": "Des caractères cachés (caractères de mise en forme ou d’étiquette invisibles) ont été supprimés de ce message. Ce que vous voyez est ce que l’agent recevra.",
         "approve": "Approuver",
         "reject": "Rejeter",

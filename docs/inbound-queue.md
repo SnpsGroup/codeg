@@ -28,7 +28,11 @@ Deleting or closing a conversation never waits on the broker: the queue is
 removed in the background. Each broker call gives up after a few seconds, and
 codeg waits at most 2 seconds for the queues on exit; whatever is left then goes
 when the connection does. Saving a different broker URL or user makes the next
-subscription open a new connection.
+subscription open a new connection; subscriptions still on the old one end at
+that moment. A save waits for a subscribe in progress and then ends it, so no
+subscription outlives the settings it was made with. A conversation deleted
+while its subscribe is in progress keeps no queue: the subscribe either finds
+it deleted, or the delete's unsubscribe runs right after it.
 
 ## Sending a message
 
@@ -44,8 +48,15 @@ Publish to the **default exchange** with the address as routing key:
 Anything else is dropped (dead-lettered if the queue has a DLX, otherwise
 discarded) and logged. Control characters (except newline and tab), every
 Unicode format character (bidi controls, zero-width characters, soft hyphen,
-the tag block U+E0000–E007F) and the line/paragraph separators U+2028/U+2029
-are stripped from the text; the card says when anything was removed.
+the tag block U+E0000–E007F), the line/paragraph separators U+2028/U+2029, the
+variation selectors U+E0100–E01EF and U+180B–180D/180F, and characters that
+render as nothing (U+034F, the Hangul fillers U+115F/1160/3164/FFA0, U+17B4/17B5)
+are stripped from the text. What ordinary text needs is kept in the one shape
+it needs: a single variation selector U+FE00–FE0F directly after a visible
+character (emoji presentation), and a single ZWNJ/ZWJ between two visible
+characters (Persian and Indic words, emoji sequences); further selectors and
+joiners, and joiners at either end, are stripped. The card says when anything
+was removed.
 
 ```python
 import pika
@@ -69,10 +80,21 @@ authorises the agent to answer it **once**: the agent gets a
 `reply_external_message` tool that takes the message id and a text. The reply
 is published to the default exchange with routing key = your `reply_to`, your
 `correlation_id`, `content_type: text/plain` and `type: codeg.reply`, as a
-mandatory publish with publisher confirms. It counts as sent only when the
-broker routed and confirmed it; otherwise the tool reports an error and the
-approval stays usable for another attempt. A second reply to the same message
-is refused.
+mandatory publish with publisher confirms, on a channel used for nothing else,
+one reply at a time. It counts as sent only when the broker routed and
+confirmed it. Delivery is at most once:
+
+- When the broker certainly did not take it (the channel was not open, the
+  message came back unroutable, or the broker refused it), the tool reports an
+  error and the approval stays usable for another attempt.
+- When the outcome is unknown (no confirm within a few seconds, or the channel
+  or connection failed after the message went out), it may have reached you.
+  The tool reports that delivery is unknown and must not be retried; the
+  approval is used up and nothing is listed as sent.
+
+A second reply to the same message is refused. An approval only ever comes back
+to the subscription it was given in, never to a later one of the same
+conversation.
 
 The agent never chooses the destination, can only reply to messages approved
 in its own conversation, and only while the subscription is alive. Sent replies

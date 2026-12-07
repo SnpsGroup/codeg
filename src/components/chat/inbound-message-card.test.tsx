@@ -76,7 +76,7 @@ describe("InboundMessageCard", () => {
 
   it("warns when approving also lets the agent reply, and counts the queue", () => {
     renderCard(vi.fn(), { wants_reply: true }, 2)
-    expect(screen.getByText(/the agent will be able to reply/)).toBeTruthy()
+    expect(screen.getByText(/the agent can reply to them once/)).toBeTruthy()
     expect(screen.getByText("+2 more")).toBeTruthy()
   })
 

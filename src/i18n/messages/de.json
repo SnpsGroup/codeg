@@ -4495,7 +4495,7 @@
         "from": "Externe Nachricht von {sender}",
         "queued": "+{count} weitere",
         "hint": "Mit der Genehmigung wird dieser Text als Ihre Nachricht an den Agenten gesendet.",
-        "wantsReply": "Der Absender bittet um eine Antwort. Wenn Sie genehmigen, kann der Agent ihm antworten.",
+        "wantsReply": "Der Absender bittet um eine Antwort. Wenn Sie genehmigen, kann der Agent ihm einmal antworten.",
         "sanitized": "Aus dieser Nachricht wurden versteckte Zeichen (unsichtbare Formatierungs- oder Tag-Zeichen) entfernt. Was Sie sehen, erhält der Agent.",
         "approve": "Genehmigen",
         "reject": "Ablehnen",

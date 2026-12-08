@@ -85,6 +85,12 @@ pub struct BrokerRequest {
     /// cancel path for that call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_handle: Option<String>,
+    /// Companion-minted key for a side-effecting call. A retry of a call
+    /// whose outcome the companion never learned carries the same id, and the
+    /// listener answers it with the first outcome instead of acting again (see
+    /// [`REQUEST_ID_TTL`]). `None` (an older companion) always executes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     /// Raw `arguments` JSON from the MCP `tools/call` request, schema-shaped
     /// per [`super::tool_schema_json`]. The main process re-parses into
     /// [`super::types::DelegationRequest`].
@@ -269,6 +275,9 @@ pub struct BrokerSubmitResultRequest {
 pub struct BrokerCreateAutomationRequest {
     pub token: String,
     pub spec: NewAutomationSpec,
+    /// See [`BrokerRequest::request_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Queue a task on the work-task board from the chat the caller is in. Backs the
@@ -277,6 +286,9 @@ pub struct BrokerCreateAutomationRequest {
 pub struct BrokerCreateWorkTaskRequest {
     pub token: String,
     pub spec: NewWorkTaskSpec,
+    /// See [`BrokerRequest::request_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// One call of a personal-agent tool (`assistant_list`, `project_list`,
@@ -447,6 +459,9 @@ pub struct BrokerExternalReplyRequest {
     pub token: String,
     pub message_id: String,
     pub text: String,
+    /// See [`BrokerRequest::request_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Predicates checked against one shared window. Backs `computer_verify`.
@@ -554,6 +569,12 @@ pub struct BrokerListAssistantsRequest {
 pub struct BrokerResponse {
     pub outcome: Value,
 }
+
+/// How long the companion remembers the `request_id` of a call it never got
+/// an answer to. The listener keeps each outcome longer, from its execution
+/// or latest replay (`REPLAY_TTL` in the listener), so a retry the companion
+/// still keys is answered from it while the listener process lives.
+pub const REQUEST_ID_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Maximum allowed frame size, 16 MiB. Guards against a misbehaving peer
 /// allocating gigabytes when reading the length prefix.
@@ -1096,6 +1117,7 @@ mod tests {
             parent_connection_id: "p1".into(),
             parent_tool_use_id: "pt1".into(),
             external_handle: Some("h1".into()),
+            request_id: None,
             input: json!({"agent_type": "codex", "task": "hi"}),
         });
         write_frame(&mut a, &msg).await.unwrap();
@@ -1226,6 +1248,7 @@ mod tests {
             parent_connection_id: "p1".into(),
             parent_tool_use_id: "pt1".into(),
             external_handle: None,
+            request_id: None,
             input: json!({"agent_type": "codex", "task": "do x"}),
         };
         let resp = client_round_trip(&pipe_name, &req).await.unwrap();
@@ -1267,6 +1290,7 @@ mod tests {
             parent_connection_id: "p1".into(),
             parent_tool_use_id: "pt1".into(),
             external_handle: None,
+            request_id: None,
             input: json!({"agent_type": "codex", "task": "do x"}),
         };
         let resp = client_round_trip(&server_path, &req).await.unwrap();

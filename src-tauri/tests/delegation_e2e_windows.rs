@@ -237,6 +237,7 @@ async fn end_to_end_named_pipe_happy_path() {
         parent_connection_id: "p1".into(),
         parent_tool_use_id: "pt-1".into(),
         external_handle: None,
+        request_id: None,
         input: json!({"agent_type": "codex", "task": "do x"}),
     };
     let ack = client_round_trip_with_retry(&pipe, &req)
@@ -371,6 +372,7 @@ async fn end_to_end_named_pipe_back_to_back_requests() {
             parent_connection_id: "p1".into(),
             parent_tool_use_id: format!("pt-{i}"),
             external_handle: None,
+            request_id: None,
             input: json!({"agent_type": "codex", "task": "x"}),
         };
         let resp = client_round_trip_with_retry(&pipe, &req)

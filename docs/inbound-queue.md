@@ -19,8 +19,9 @@ in that conversation.
    (`codeg.s.<32 hex>`) and give it to whoever should send.
 
 The queue lives while the subscription does. It is deleted when you
-unsubscribe, when the conversation is deleted or marked completed/cancelled,
-when the broker settings are saved, and when codeg exits. It is declared
+unsubscribe, when the conversation is deleted, when you mark it completed or
+cancelled (status changes codeg makes on its own do not remove it), when the
+broker settings are saved, and when codeg exits. It is declared
 `exclusive`, so the broker also deletes it if codeg dies. Subscriptions are not
 restored on restart.
 
@@ -30,9 +31,13 @@ codeg waits at most 2 seconds for the queues on exit; whatever is left then goes
 when the connection does. Saving a different broker URL or user makes the next
 subscription open a new connection; subscriptions still on the old one end at
 that moment. A save waits for a subscribe in progress and then ends it, so no
-subscription outlives the settings it was made with. A conversation deleted
-while its subscribe is in progress keeps no queue: the subscribe either finds
-it deleted, or the delete's unsubscribe runs right after it.
+subscription outlives the settings it was made with. A conversation closed
+(marked completed or cancelled by you) or deleted while its subscribe is in
+progress keeps no queue: if the subscribe has not yet reached the broker step
+it is refused, otherwise the close's unsubscribe runs right after it. A
+subscribe started after a close is not refused; the completed and cancelled
+statuses are also set on conversations still in use, so the status alone
+never blocks an inbox.
 
 ## Sending a message
 

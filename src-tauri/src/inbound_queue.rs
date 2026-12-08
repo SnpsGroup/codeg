@@ -121,9 +121,10 @@ fn reply_target(raw: &RawDelivery) -> Result<Option<ReplyTarget>, &'static str> 
 /// differently from what the model receives, and are always removed: control
 /// characters other than newline/tab, every format (`Cf`) character except
 /// ZWNJ/ZWJ — bidi overrides, zero-width characters, soft hyphen — the whole
-/// tag block (invisible "ASCII smuggling"), the line/paragraph separators,
-/// the variation selectors no text needs, and the fillers that render blank.
-/// ZWNJ/ZWJ and U+FE00–FE0F are kept or removed by [`sanitize_text`], which
+/// tag block and the rest of plane 14 (invisible "ASCII smuggling"), the
+/// unassigned specials U+FFF0–FFF8, the line/paragraph separators, the
+/// variation selectors no text needs, and the fillers that render blank.
+/// ZWNJ/ZWJ and U+FE0E/FE0F are kept or removed by [`sanitize_text`], which
 /// sees their neighbours.
 fn is_hidden(c: char) -> bool {
     match c {
@@ -148,13 +149,18 @@ fn is_hidden(c: char) -> bool {
         | '\u{13430}'..='\u{1343F}'
         | '\u{1BCA0}'..='\u{1BCA3}'
         | '\u{1D173}'..='\u{1D17A}'
-        // Tag block, assigned or not.
-        | '\u{E0000}'..='\u{E007F}'
+        // Tag block, variation selectors supplement and the unassigned rest
+        // of that range: all default-ignorable, so all render as nothing.
+        | '\u{E0000}'..='\u{E0FFF}'
+        // Unassigned, reserved as default-ignorable like U+FFF9–FFFB.
+        | '\u{FFF0}'..='\u{FFF8}'
         | '\u{2028}'
         | '\u{2029}'
-        // Variation selectors (`Mn`, not `Cf`) outside U+FE00–FE0F: the
-        // supplement and the Mongolian free variation selectors.
-        | '\u{E0100}'..='\u{E01EF}'
+        // Variation selectors (`Mn`, not `Cf`) other than U+FE0E/FE0F: the
+        // standardized-variant ones (one after each letter would carry four
+        // hidden bits) and the Mongolian free variation selectors. The
+        // supplement is in the plane 14 range above.
+        | '\u{FE00}'..='\u{FE0D}'
         | '\u{180B}'..='\u{180D}'
         | '\u{180F}'
         // Combining grapheme joiner, Hangul fillers, Khmer inherent vowels:
@@ -175,7 +181,7 @@ fn is_joiner(c: char) -> bool {
 }
 
 fn is_selector(c: char) -> bool {
-    matches!(c, '\u{FE00}'..='\u{FE0F}')
+    matches!(c, '\u{FE0E}' | '\u{FE0F}')
 }
 
 /// A character a reader sees on its own.
@@ -189,8 +195,8 @@ fn is_visible(c: char) -> bool {
 ///
 /// Every [`is_hidden`] character goes. What legitimate text needs is kept,
 /// in the one shape it needs it in, so it cannot carry a hidden payload:
-///   * one variation selector U+FE00–FE0F directly after a visible character
-///     (emoji and text presentation); any further selector goes;
+///   * one presentation selector U+FE0E/FE0F directly after a visible
+///     character (text and emoji presentation); any further selector goes;
 ///   * one ZWNJ/ZWJ between two visible characters (Persian and Indic words,
 ///     emoji sequences, where the left one may carry its selector); runs and
 ///     joiners at either end go.
@@ -546,6 +552,12 @@ struct Inner {
     connection: tokio::sync::Mutex<Option<(String, Connection)>>,
     /// Never held across an await.
     subscriptions: Mutex<HashMap<i32, Subscription>>,
+    /// Close counter, and the count at each conversation's latest close: see
+    /// [`InboundQueueManager::close_mark`]. Never held across an await.
+    // ponytail: one entry per conversation ever closed or deleted in this
+    // process; prune entries older than every subscribe in flight if that
+    // ever matters.
+    closes: Mutex<(u64, HashMap<i32, u64>)>,
     /// Conversations [`InboundQueueManager::unsubscribe`] has finished with.
     #[cfg(test)]
     unsubscribed: Mutex<Vec<i32>>,
@@ -806,6 +818,20 @@ impl InboundQueueManager {
         self.lock().contains_key(&conversation_id)
     }
 
+    fn closes(&self) -> std::sync::MutexGuard<'_, (u64, HashMap<i32, u64>)> {
+        self.inner
+            .closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Taken when a subscribe request begins, before anything it may wait
+    /// on, and handed to [`subscribe`](Self::subscribe): a close of the
+    /// conversation after this mark refuses the subscribe.
+    pub fn close_mark(&self) -> u64 {
+        self.closes().0
+    }
+
     /// Create the conversation's queue and start consuming. Idempotent: a
     /// conversation that is already subscribed on a usable connection keeps
     /// its address.
@@ -815,14 +841,32 @@ impl InboundQueueManager {
     /// the conversation still exists) cannot change before the queue is
     /// declared without the change's own unsubscribe queueing behind this
     /// call; an error from it ends the subscribe with nothing created.
+    ///
+    /// A close or delete of the conversation (an
+    /// [`unsubscribe_in_background`](Self::unsubscribe_in_background)) after
+    /// `mark` ([`close_mark`](Self::close_mark)) and before the connection
+    /// lock is held refuses the subscribe; one after finds the lock busy and
+    /// queues its unsubscribe behind this call. Either way the conversation
+    /// ends unsubscribed.
     pub async fn subscribe(
         &self,
         conversation_id: i32,
         discoverable: bool,
+        mark: u64,
         emitter: &EventEmitter,
         prepare: impl Future<Output = Result<(String, DiscoveryInfo), AppCommandError>>,
     ) -> Result<InboundSubscription, AppCommandError> {
         let mut connection = self.inner.connection.lock().await;
+        if self
+            .closes()
+            .1
+            .get(&conversation_id)
+            .is_some_and(|&closed| closed > mark)
+        {
+            return Err(AppCommandError::invalid_input(
+                "the conversation was closed while its inbox was being opened",
+            ));
+        }
         let (broker_uri, info) = prepare.await?;
         let broker_uri = broker_uri.as_str();
         let reuse = reusable(connection.as_ref(), broker_uri);
@@ -1124,6 +1168,14 @@ impl InboundQueueManager {
     /// subscribed and no subscribe is in flight. Needs a Tokio runtime; without
     /// one it does nothing (the exclusive queue still dies with the process).
     pub fn unsubscribe_in_background(&self, conversation_id: i32) {
+        // A subscribe that has not reached the connection lock yet is refused
+        // by this record (see `subscribe`).
+        {
+            let mut closes = self.closes();
+            closes.0 += 1;
+            let count = closes.0;
+            closes.1.insert(conversation_id, count);
+        }
         // A busy connection lock may be a subscribe of this very conversation
         // still in flight; the spawned unsubscribe waits for it to finish.
         let busy = self.inner.connection.try_lock().is_err();
@@ -1387,6 +1439,13 @@ mod tests {
         for hidden in [
             '\u{E0100}',
             '\u{E01EF}',
+            // Unassigned default-ignorables: plane 14 past the tag block and
+            // the selectors, and the specials before U+FFF9.
+            '\u{E0080}',
+            '\u{E01F0}',
+            '\u{E0FFF}',
+            '\u{FFF0}',
+            '\u{FFF8}',
             '\u{180B}',
             '\u{180C}',
             '\u{180D}',
@@ -1413,12 +1472,15 @@ mod tests {
         // Emoji presentation is ordinary text.
         assert_eq!(sanitize_text("ok ❤\u{FE0F}"), ("ok ❤\u{FE0F}".into(), false));
         assert_eq!(sanitize_text("☺\u{FE0E}"), ("☺\u{FE0E}".into(), false));
-        // A run after a visible character keeps only the first FE0x; the
-        // supplement goes whatever its position.
+        // Only the presentation selectors are kept, one after a visible
+        // character; the rest go whatever their position, and a selector
+        // behind a removed one goes too.
         assert_eq!(
             sanitize_text("a\u{FE01}\u{FE02}\u{FE0F}\u{E0100}\u{E01EF}b"),
-            ("a\u{FE01}b".into(), true)
+            ("ab".into(), true)
         );
+        assert_eq!(sanitize_text("☺\u{FE0E}\u{FE0F}"), ("☺\u{FE0E}".into(), true));
+        assert_eq!(sanitize_text("❤\u{FE0F}\u{FE0F}"), ("❤\u{FE0F}".into(), true));
         assert_eq!(
             sanitize_text("a\u{E0100}\u{FE0F}b"),
             ("ab".into(), true),
@@ -1427,6 +1489,20 @@ mod tests {
         // Not after something visible: at the start, after whitespace.
         assert_eq!(sanitize_text("\u{FE0F}a"), ("a".into(), true));
         assert_eq!(sanitize_text("a \u{FE0F}"), ("a ".into(), true));
+    }
+
+    /// A standardized-variation selector after every letter would hide four
+    /// bits per character in text that looks plain.
+    #[test]
+    fn strips_every_variation_selector_but_the_presentation_ones() {
+        for selector in '\u{FE00}'..='\u{FE0D}' {
+            assert_eq!(
+                sanitize_text(&format!("a{selector}b{selector}")),
+                ("ab".to_string(), true),
+                "U+{:04X}",
+                selector as u32
+            );
+        }
     }
 
     #[test]
@@ -1732,7 +1808,7 @@ mod tests {
             agent_type: "claude_code".into(),
         };
         let sub = manager
-            .subscribe(7, true, &EventEmitter::Noop, async { Ok((uri.clone(), info)) })
+            .subscribe(7, true, 0, &EventEmitter::Noop, async { Ok((uri.clone(), info)) })
             .await
             .unwrap();
         assert!(sub.address.starts_with(ADDRESS_PREFIX));
@@ -1952,7 +2028,7 @@ mod tests {
             let (manager, checked) = (manager.clone(), checked.clone());
             async move {
                 manager
-                    .subscribe(1, false, &EventEmitter::Noop, async move {
+                    .subscribe(1, false, 0, &EventEmitter::Noop, async move {
                         checked.store(true, std::sync::atomic::Ordering::SeqCst);
                         Err(AppCommandError::not_found("conversation not found"))
                     })
@@ -1974,6 +2050,121 @@ mod tests {
         assert!(err.message.contains("conversation not found"), "{err}");
         assert!(manager.list().is_empty());
         assert!(manager.inner.connection.lock().await.is_none(), "no connection opened");
+    }
+
+    fn info() -> DiscoveryInfo {
+        DiscoveryInfo {
+            title: None,
+            folder: None,
+            agent_type: "codex".into(),
+        }
+    }
+
+    /// A close that lands while a subscribe waits (here: behind a stalled
+    /// broker call) finds nothing to unsubscribe yet; the subscribe must not
+    /// go on to open the inbox. Without the close it would connect (and,
+    /// with a broker, subscribe).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_before_the_connection_lock_refuses_the_subscribe() {
+        let manager = InboundQueueManager::new();
+        let mark = manager.close_mark();
+        let stalled = manager.stall_for_test().await;
+        let subscribe = tokio::spawn({
+            let manager = manager.clone();
+            async move {
+                manager
+                    .subscribe(1, false, mark, &EventEmitter::Noop, async {
+                        Ok(("amqp://localhost:1".to_string(), info()))
+                    })
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        manager.unsubscribe_in_background(1);
+        drop(stalled);
+        let err = tokio::time::timeout(Duration::from_secs(10), subscribe)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("closed"), "{err}");
+        assert!(manager.inner.connection.lock().await.is_none(), "no connection tried");
+        assert!(!manager.is_subscribed(1));
+
+        // A close before the mark is no reason to refuse: the conversation is
+        // reopened and subscribed anew (here it gets as far as `prepare`).
+        let err = manager
+            .subscribe(1, false, manager.close_mark(), &EventEmitter::Noop, async {
+                Err(AppCommandError::not_found("prepared"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "prepared");
+    }
+
+    /// A close that lands once the subscribe holds the connection lock (here:
+    /// during `prepare`) queues its unsubscribe behind the subscribe, which
+    /// therefore ends unsubscribed whatever it achieved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_under_the_connection_lock_unsubscribes_after_the_subscribe() {
+        let manager = InboundQueueManager::new();
+        take_scheduled_for_test();
+        // Not refused: the close came after the check. (`prepare` fails so
+        // that no broker is needed; the broker test below covers success.)
+        let err = manager
+            .subscribe(1, false, manager.close_mark(), &EventEmitter::Noop, async {
+                manager.unsubscribe_in_background(1);
+                Err(AppCommandError::not_found("prepared"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "prepared");
+        assert_eq!(take_scheduled_for_test(), vec![1], "the close queued its unsubscribe");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.inner.unsubscribed.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the queued unsubscribe never ran");
+        assert!(!manager.is_subscribed(1));
+    }
+
+    /// Both close interleavings against a real broker, where the subscribe
+    /// would otherwise succeed.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a RabbitMQ at CODEG_TEST_AMQP_URL"]
+    async fn a_conversation_closed_during_its_subscribe_ends_unsubscribed() {
+        let uri = amqp_url();
+        let manager = InboundQueueManager::new();
+        // Closed before the connection lock: refused.
+        let mark = manager.close_mark();
+        manager.unsubscribe_in_background(1);
+        let err = manager
+            .subscribe(1, false, mark, &EventEmitter::Noop, async {
+                Ok((uri.clone(), info()))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("closed"), "{err}");
+        assert!(!manager.is_subscribed(1));
+        // Closed under the connection lock: the subscribe succeeds, then the
+        // queued unsubscribe removes it.
+        manager
+            .subscribe(2, false, manager.close_mark(), &EventEmitter::Noop, async {
+                manager.unsubscribe_in_background(2);
+                Ok((uri.clone(), info()))
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.is_subscribed(2) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the queued unsubscribe never ran");
+        manager.shutdown().await;
     }
 
     fn amqp_url() -> String {
@@ -2023,13 +2214,13 @@ mod tests {
             agent_type: "codex".into(),
         };
         let on_first = manager
-            .subscribe(1, false, &EventEmitter::Noop, async {
+            .subscribe(1, false, 0, &EventEmitter::Noop, async {
                 Ok((first.clone(), info()))
             })
             .await
             .unwrap();
         manager
-            .subscribe(2, false, &EventEmitter::Noop, async {
+            .subscribe(2, false, 0, &EventEmitter::Noop, async {
                 Ok((second.clone(), info()))
             })
             .await
@@ -2041,7 +2232,7 @@ mod tests {
             vec![2]
         );
         let again = manager
-            .subscribe(1, false, &EventEmitter::Noop, async {
+            .subscribe(1, false, 0, &EventEmitter::Noop, async {
                 Ok((second.clone(), info()))
             })
             .await

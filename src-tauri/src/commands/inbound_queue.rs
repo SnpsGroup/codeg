@@ -29,6 +29,21 @@ const PASSWORD_SECRET: &str = "inbound-queue-password";
 // ponytail: one process-wide lock; saves and subscribes are rare and short.
 static SETTINGS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Advanced by every save, before it lets go of [`SETTINGS_LOCK`]. A reader
+/// that read the secret store without the lock (it may block on a keychain
+/// prompt) knows its password still goes with the settings when the
+/// generation it saw before reading is the one it finds under the lock.
+static SETTINGS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Advances [`SETTINGS_GENERATION`] when dropped: on every way out of a save.
+struct NextGeneration;
+
+impl Drop for NextGeneration {
+    fn drop(&mut self) {
+        SETTINGS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct InboundQueueSettings {
@@ -41,13 +56,50 @@ pub struct InboundQueueSettings {
 }
 
 pub async fn load_inbound_queue_settings(conn: &DatabaseConnection) -> InboundQueueSettings {
-    let mut settings = match app_metadata_service::get_value(conn, KEY_INBOUND_QUEUE_SETTINGS).await
-    {
+    let mut settings = load_saved_settings(conn).await;
+    settings.has_password = matches!(read_stored_password().await, Ok(Some(_)));
+    settings
+}
+
+/// The persisted settings, without asking the secret store (`has_password`
+/// false).
+async fn load_saved_settings(conn: &DatabaseConnection) -> InboundQueueSettings {
+    match app_metadata_service::get_value(conn, KEY_INBOUND_QUEUE_SETTINGS).await {
         Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
         _ => InboundQueueSettings::default(),
-    };
-    settings.has_password = matches!(keyring_store::get_secret(PASSWORD_SECRET), Ok(Some(_)));
-    settings
+    }
+}
+
+/// Read the stored password off the async threads: the OS keyring may block
+/// on a prompt.
+async fn read_stored_password() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| keyring_store::get_secret(PASSWORD_SECRET))
+        .await
+        .unwrap_or_else(|e| Err(format!("secret store read failed: {e}")))
+}
+
+/// Read the stored password (when `read`) with no lock held, so a keychain
+/// prompt stalls this caller alone, then take [`SETTINGS_LOCK`]. A save in
+/// between means reading again: what is returned goes with the settings the
+/// caller reads under the lock.
+async fn read_then_lock(
+    read: bool,
+) -> (
+    Option<Result<Option<String>, String>>,
+    tokio::sync::MutexGuard<'static, ()>,
+) {
+    loop {
+        let generation = SETTINGS_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let stored = if read {
+            Some(read_stored_password().await)
+        } else {
+            None
+        };
+        let reading = SETTINGS_LOCK.lock().await;
+        if SETTINGS_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            return (stored, reading);
+        }
+    }
 }
 
 /// Push the persisted switch onto the runtime flag. Called at startup.
@@ -62,21 +114,22 @@ fn same_broker(persisted: &InboundQueueSettings, requested: &InboundQueueSetting
         && persisted.username.trim() == requested.username.trim()
 }
 
-/// The password the caller supplied, else the stored one — but the stored one
-/// only when `stored_allowed` (see [`same_broker`]).
+/// The password the caller supplied, else the stored one as read from the
+/// secret store — `stored` is `None` where the stored one is not allowed (see
+/// [`same_broker`]).
 fn resolve_password(
     supplied: Option<String>,
-    stored_allowed: bool,
+    stored: Option<Result<Option<String>, String>>,
 ) -> Result<String, AppCommandError> {
     if let Some(password) = supplied.filter(|p| !p.is_empty()) {
         return Ok(password);
     }
-    if !stored_allowed {
+    let Some(stored) = stored else {
         return Err(AppCommandError::invalid_input(
             "enter the broker password: the stored one is only used with the saved URL and username",
         ));
-    }
-    keyring_store::get_secret(PASSWORD_SECRET)
+    };
+    stored
         .map_err(AppCommandError::configuration_invalid)?
         .ok_or_else(|| AppCommandError::configuration_missing("broker password is not set"))
 }
@@ -120,38 +173,46 @@ pub async fn set_inbound_queue_settings_core(
         build_broker_uri(&desired.url, &desired.username, "")
             .map_err(AppCommandError::invalid_input)?;
     }
-    let _saving = SETTINGS_LOCK.lock().await;
-    let persisted = load_inbound_queue_settings(conn).await;
-    let change = secret_change(&persisted, &desired, password);
-    match &change {
-        SecretChange::Store(password) => keyring_store::set_secret(PASSWORD_SECRET, password)
-            .map_err(AppCommandError::configuration_invalid)?,
-        SecretChange::Delete => keyring_store::delete_secret(PASSWORD_SECRET)
-            .map_err(AppCommandError::configuration_invalid)?,
-        SecretChange::Keep => {}
-    }
-    desired.has_password = false;
-    let raw = serde_json::to_string(&desired)
-        .map_err(|e| AppCommandError::invalid_input(e.to_string()))?;
-    if let Err(err) = app_metadata_service::upsert_value(conn, KEY_INBOUND_QUEUE_SETTINGS, &raw).await
     {
-        // The new password must not stay behind with the old URL and user.
-        if matches!(change, SecretChange::Store(_)) {
-            if let Err(cleanup) = keyring_store::delete_secret(PASSWORD_SECRET) {
-                tracing::warn!(%cleanup, "inbound queue: could not withdraw the new password");
-            }
+        let _saving = SETTINGS_LOCK.lock().await;
+        // Dropped before `_saving`.
+        let _next = NextGeneration;
+        // URL and username are all `secret_change` looks at.
+        let persisted = load_saved_settings(conn).await;
+        let change = secret_change(&persisted, &desired, password);
+        // The save's own write stays under the lock: it is what the lock
+        // keeps consistent.
+        match &change {
+            SecretChange::Store(password) => keyring_store::set_secret(PASSWORD_SECRET, password)
+                .map_err(AppCommandError::configuration_invalid)?,
+            SecretChange::Delete => keyring_store::delete_secret(PASSWORD_SECRET)
+                .map_err(AppCommandError::configuration_invalid)?,
+            SecretChange::Keep => {}
         }
-        return Err(AppCommandError::from(err));
+        desired.has_password = false;
+        let raw = serde_json::to_string(&desired)
+            .map_err(|e| AppCommandError::invalid_input(e.to_string()))?;
+        if let Err(err) =
+            app_metadata_service::upsert_value(conn, KEY_INBOUND_QUEUE_SETTINGS, &raw).await
+        {
+            // The new password must not stay behind with the old URL and user.
+            if matches!(change, SecretChange::Store(_)) {
+                if let Err(cleanup) = keyring_store::delete_secret(PASSWORD_SECRET) {
+                    tracing::warn!(%cleanup, "inbound queue: could not withdraw the new password");
+                }
+            }
+            return Err(AppCommandError::from(err));
+        }
+        crate::inbound_queue::set_enabled(desired.enabled);
+        manager().shutdown().await;
+        emit_event(
+            emitter,
+            INBOUND_QUEUE_CHANGED_EVENT,
+            InboundQueueChange {
+                conversation_id: None,
+            },
+        );
     }
-    crate::inbound_queue::set_enabled(desired.enabled);
-    manager().shutdown().await;
-    emit_event(
-        emitter,
-        INBOUND_QUEUE_CHANGED_EVENT,
-        InboundQueueChange {
-            conversation_id: None,
-        },
-    );
     Ok(load_inbound_queue_settings(conn).await)
 }
 
@@ -160,10 +221,14 @@ pub async fn test_inbound_queue_connection_core(
     settings: InboundQueueSettings,
     password: Option<String>,
 ) -> Result<(), AppCommandError> {
+    let password = password.filter(|p| !p.is_empty());
+    // The stored password is not even read for another broker or user.
+    let read = password.is_none() && same_broker(&load_saved_settings(conn).await, &settings);
     let uri = {
-        let _reading = SETTINGS_LOCK.lock().await;
-        let persisted = load_inbound_queue_settings(conn).await;
-        let password = resolve_password(password, same_broker(&persisted, &settings))?;
+        let (stored, _reading) = read_then_lock(read).await;
+        let persisted = load_saved_settings(conn).await;
+        let stored = stored.filter(|_| same_broker(&persisted, &settings));
+        let password = resolve_password(password, stored)?;
         build_broker_uri(&settings.url, settings.username.trim(), &password)
             .map_err(AppCommandError::invalid_input)?
     };
@@ -176,14 +241,21 @@ pub async fn inbound_queue_subscribe_core(
     conversation_id: i32,
     discoverable: bool,
 ) -> Result<InboundSubscription, AppCommandError> {
-    let _reading = SETTINGS_LOCK.lock().await;
+    // Before anything this request may wait on: a close of the conversation
+    // from here on refuses the subscribe (see `subscribe`).
+    let mark = manager().close_mark();
+    let not_enabled =
+        || AppCommandError::configuration_missing("the message queue is not enabled in settings");
+    // No reason to touch the secret store when switched off.
+    if !load_saved_settings(conn).await.enabled {
+        return Err(not_enabled());
+    }
+    let (stored, _reading) = read_then_lock(true).await;
     // Checked under the manager's connection lock: see `subscribe`.
     let prepare = async {
-        let settings = load_inbound_queue_settings(conn).await;
+        let settings = load_saved_settings(conn).await;
         if !settings.enabled {
-            return Err(AppCommandError::configuration_missing(
-                "the message queue is not enabled in settings",
-            ));
+            return Err(not_enabled());
         }
         // Only a live conversation can have an inbox.
         let conversation = conversation_service::get_by_id(conn, conversation_id)
@@ -198,7 +270,8 @@ pub async fn inbound_queue_subscribe_core(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
-        let password = resolve_password(None, true)?;
+        // Read for these very settings: no save came in between.
+        let password = resolve_password(None, stored)?;
         let uri = build_broker_uri(&settings.url, &settings.username, &password)
             .map_err(AppCommandError::configuration_invalid)?;
         Ok((
@@ -211,7 +284,7 @@ pub async fn inbound_queue_subscribe_core(
         ))
     };
     manager()
-        .subscribe(conversation_id, discoverable, emitter, prepare)
+        .subscribe(conversation_id, discoverable, mark, emitter, prepare)
         .await
 }
 
@@ -294,6 +367,11 @@ pub async fn inbound_queue_resolve(
 mod tests {
     use super::*;
 
+    /// Held for the whole body of every test here that takes or waits on the
+    /// process-wide [`SETTINGS_LOCK`] (or stalls the process-wide manager),
+    /// so their timing assertions see only their own traffic.
+    static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn settings_default_to_off_and_survive_garbage() {
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
@@ -349,14 +427,15 @@ mod tests {
         }
         // A supplied password is always usable; the stored one is refused
         // before the secret store is even read.
-        assert_eq!(resolve_password(Some("pw".into()), false).unwrap(), "pw");
-        let err = resolve_password(None, false).unwrap_err();
+        assert_eq!(resolve_password(Some("pw".into()), None).unwrap(), "pw");
+        let err = resolve_password(None, None).unwrap_err();
         assert!(err.to_string().contains("enter the broker password"), "{err}");
     }
 
     /// Testing against another URL or user never borrows the stored password.
     #[tokio::test]
     async fn testing_another_broker_requires_the_password() {
+        let _serial = TEST_SERIAL.lock().await;
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let saved = broker("amqps://mq.example.com:5671/prod", "codeg");
         app_metadata_service::upsert_value(
@@ -423,6 +502,7 @@ mod tests {
     /// whose subscription the save then ends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_save_waits_for_a_subscribe_in_flight() {
+        let _serial = TEST_SERIAL.lock().await;
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         let before = broker("amqp://localhost:5672", "codeg");
         persist(&db.conn, &before).await;
@@ -433,7 +513,14 @@ mod tests {
             let conn = db.conn.clone();
             async move { inbound_queue_subscribe_core(&conn, &EventEmitter::Noop, -7, false).await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The subscribe holds the settings once it has read the secret store.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while SETTINGS_LOCK.try_lock().is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the subscribe never took the settings lock");
         // Same URL and user, so the stored password is not touched.
         let save = tokio::spawn({
             let conn = db.conn.clone();
@@ -456,24 +543,77 @@ mod tests {
         assert!(!load_inbound_queue_settings(&db.conn).await.enabled);
     }
 
+    /// A conversation numbered above `floor`. The manager is process-wide,
+    /// every test database numbers its conversations from 1, and tests
+    /// elsewhere close low ids on it: a close of "this" id by another test
+    /// would refuse this test's subscribe.
+    async fn seed_conversation_above(db: &crate::db::AppDatabase, floor: i32) -> i32 {
+        let folder = crate::db::test_helpers::seed_folder(db, "/tmp/codeg-inbound").await;
+        loop {
+            let id = crate::db::test_helpers::seed_conversation(
+                db,
+                folder,
+                crate::models::agent::AgentType::Codex,
+            )
+            .await;
+            if id > floor {
+                return id;
+            }
+        }
+    }
+
     /// A deleted conversation gets no inbox.
     #[tokio::test]
     async fn a_deleted_conversation_cannot_subscribe() {
+        let _serial = TEST_SERIAL.lock().await;
         let db = crate::db::test_helpers::fresh_in_memory_db().await;
         persist(&db.conn, &broker("amqp://localhost:5672", "codeg")).await;
-        let folder = crate::db::test_helpers::seed_folder(&db, "/tmp/codeg-inbound-deleted").await;
-        let id = crate::db::test_helpers::seed_conversation(
-            &db,
-            folder,
-            crate::models::agent::AgentType::Codex,
-        )
-        .await;
+        let id = seed_conversation_above(&db, 100).await;
         conversation_service::soft_delete(&db.conn, id).await.unwrap();
         let err = inbound_queue_subscribe_core(&db.conn, &EventEmitter::Noop, id, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("conversation not found"), "{err}");
         assert!(!manager().is_subscribed(id));
+    }
+
+    /// A close that lands while a subscribe waits for the settings finds
+    /// nothing to unsubscribe yet; the subscribe is refused. A conversation
+    /// that was already completed or cancelled (statuses also set on live
+    /// conversations) is not refused for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conversation_closed_while_its_subscribe_waits_stays_unsubscribed() {
+        let _serial = TEST_SERIAL.lock().await;
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        persist(&db.conn, &broker("amqp://localhost:5672", "codeg")).await;
+        for (status, floor) in [("completed", 110), ("cancelled", 120)] {
+            let id = seed_conversation_above(&db, floor).await;
+            let saving = SETTINGS_LOCK.lock().await;
+            let subscribe = tokio::spawn({
+                let conn = db.conn.clone();
+                async move { inbound_queue_subscribe_core(&conn, &EventEmitter::Noop, id, false).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!subscribe.is_finished());
+            crate::commands::conversations::update_conversation_status_core(
+                &db.conn,
+                id,
+                status.into(),
+            )
+            .await
+            .unwrap();
+            drop(saving);
+            let err = subscribe.await.unwrap().unwrap_err();
+            assert!(err.to_string().contains("closed"), "{status}: {err}");
+            assert!(!manager().is_subscribed(id));
+
+            // Whatever the machine has (a stored password, a local broker),
+            // this one is not refused for the close.
+            match inbound_queue_subscribe_core(&db.conn, &EventEmitter::Noop, id, false).await {
+                Err(err) => assert!(!err.to_string().contains("closed"), "{status}: {err}"),
+                Ok(_) => manager().unsubscribe(id).await,
+            }
+        }
     }
 
     #[tokio::test]

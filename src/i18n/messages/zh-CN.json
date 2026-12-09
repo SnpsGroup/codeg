@@ -4499,7 +4499,12 @@
         "sanitized": "已从此消息中移除隐藏字符（不可见的格式字符或标签字符）。你看到的内容就是智能体将收到的内容。",
         "approve": "批准",
         "reject": "拒绝",
-        "submitError": "操作未完成，请重试。"
+        "submitError": "操作未完成，请重试。",
+        "awaiting": "已批准，智能体就绪后发送",
+        "lastError": "上次发送失败：{error}",
+        "discard": "丢弃",
+        "sending": "正在发送给智能体",
+        "retry": "重试"
       },
       "inboundQueue": {
         "menuLabel": "外部收件箱",

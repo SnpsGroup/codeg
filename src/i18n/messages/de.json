@@ -4499,7 +4499,12 @@
         "sanitized": "Aus dieser Nachricht wurden versteckte Zeichen (unsichtbare Formatierungs- oder Tag-Zeichen) entfernt. Was Sie sehen, erhält der Agent.",
         "approve": "Genehmigen",
         "reject": "Ablehnen",
-        "submitError": "Das hat nicht geklappt. Versuchen Sie es erneut."
+        "submitError": "Das hat nicht geklappt. Versuchen Sie es erneut.",
+        "awaiting": "Freigegeben, wird gesendet, sobald der Agent bereit ist",
+        "lastError": "Der letzte Sendeversuch ist fehlgeschlagen: {error}",
+        "discard": "Verwerfen",
+        "sending": "Wird an den Agenten gesendet",
+        "retry": "Erneut versuchen"
       },
       "inboundQueue": {
         "menuLabel": "Externer Posteingang",

@@ -9275,12 +9275,22 @@ export interface InboundSentReply {
   sent_at: string
 }
 
+/** An approved message the backend holds until the agent can take it. */
+export interface InboundAwaitingMessage extends InboundMessage {
+  /** Why the last attempt to send it failed, when one did. */
+  last_error: string | null
+  /** It is being handed to the agent right now. */
+  sending: boolean
+}
+
 export interface InboundSubscription {
   conversation_id: number
   /** The queue name publishers send to. */
   address: string
   discoverable: boolean
   pending: InboundMessage[]
+  /** Approved, oldest first, not yet handed to the agent. */
+  awaiting: InboundAwaitingMessage[]
   replies: InboundSentReply[]
 }
 

@@ -7889,17 +7889,38 @@ export async function inboundQueueList(): Promise<InboundSubscription[]> {
   return getTransport().call("inbound_queue_list")
 }
 
-/** Approve or reject a pending message. Approved → the prompt to send, with
- *  its provenance header already attached. Rejects if another client already
- *  handled the message. */
+/** Approve or reject a pending message. An approved one is the backend's to
+ *  deliver: it goes to the agent as soon as a live connection is free, and
+ *  waits in the subscription's `awaiting` list until then. Rejects if another
+ *  client already handled the message. */
 export async function inboundQueueResolve(
   conversationId: number,
   messageId: string,
   accept: boolean
-): Promise<string | null> {
+): Promise<void> {
   return getTransport().call("inbound_queue_resolve", {
     conversationId,
     messageId,
     accept,
+  })
+}
+
+/** Ask the backend to hand the oldest approved message to the agent now, if
+ *  the conversation's connection can take it. Harmless when it cannot. */
+export async function inboundQueueDeliver(
+  conversationId: number
+): Promise<void> {
+  return getTransport().call("inbound_queue_deliver", { conversationId })
+}
+
+/** Drop an approved message that has not reached the agent yet. Rejects if
+ *  it is no longer waiting (delivered, or discarded elsewhere). */
+export async function inboundQueueDiscard(
+  conversationId: number,
+  messageId: string
+): Promise<void> {
+  return getTransport().call("inbound_queue_discard", {
+    conversationId,
+    messageId,
   })
 }

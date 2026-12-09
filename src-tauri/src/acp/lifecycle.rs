@@ -465,6 +465,21 @@ pub(crate) async fn handle_event(
                 )
                 .await;
             }
+
+            // The agent is free: an approved external message waiting for it
+            // goes now. After the status write, so the row's InProgress for
+            // that prompt lands after this turn's own status. On a task of its
+            // own: this worker must not wait on a send.
+            if crate::inbound_queue::manager().has_awaiting(cid) {
+                let conn_mgr = manager.clone_ref();
+                let db = crate::db::AppDatabase {
+                    conn: db_conn.clone(),
+                };
+                tokio::spawn(async move {
+                    crate::commands::inbound_queue::deliver_approved_core(&conn_mgr, &db, cid)
+                        .await;
+                });
+            }
             Ok(())
         }
         AcpEvent::NativeSessionTitle { title } => {
@@ -4090,6 +4105,81 @@ mod tests {
             read_row_status(&db, conv.id).await,
             ConversationStatus::PendingReview
         );
+    }
+
+    /// The end of a turn hands an approved external message waiting for the
+    /// agent to it, off this worker. The turn's `TurnComplete` goes through
+    /// the same reducer as in production (`emit_with_state`), which leaves
+    /// the connection `Connected` before this worker sees the event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_complete_delivers_an_approved_inbound_message() {
+        use sea_orm::ConnectionTrait;
+        // The inbox manager is process-wide: an id no other test uses.
+        const CID: i32 = 917_331;
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/turn-inbound").await;
+        let conv = conversation_service::create(&db.conn, folder_id, AgentType::Codex, None, None)
+            .await
+            .unwrap();
+        db.conn
+            .execute_unprepared(&format!(
+                "UPDATE conversation SET id = {CID} WHERE id = {}",
+                conv.id
+            ))
+            .await
+            .unwrap();
+        let mgr = ConnectionManager::new();
+        let mut rx = mgr
+            .insert_test_connection_live(
+                "c1",
+                AgentType::Codex,
+                Some(std::path::PathBuf::from("/tmp/turn-inbound")),
+                EventEmitter::Noop,
+            )
+            .await;
+        {
+            let state = mgr.get_state("c1").await.unwrap();
+            let mut s = state.write().await;
+            // A prompted turn is running.
+            s.conversation_id = Some(CID);
+            s.status = ConnectionStatus::Prompting;
+            s.turn_in_flight = true;
+        }
+        let inbox = crate::inbound_queue::manager();
+        inbox.approved_for_test(CID, "codeg.s.lifecycle", &["m1"]);
+
+        let turn_complete = AcpEvent::TurnComplete {
+            session_id: "ext-1".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "codex".into(),
+        };
+        let state = mgr.get_state("c1").await.unwrap();
+        emit_with_state(&state, &EventEmitter::Noop, turn_complete.clone()).await;
+        assert_eq!(state.read().await.status, ConnectionStatus::Connected);
+        let env = EventEnvelope {
+            seq: 1,
+            connection_id: "c1".to_string(),
+            payload: turn_complete,
+        };
+        handle_event(&db.conn, &mgr, &env, None, None)
+            .await
+            .unwrap();
+
+        let command = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the approved message was not delivered")
+            .expect("connection channel open");
+        assert!(matches!(
+            command,
+            crate::acp::connection::ConnectionCommand::Prompt { .. }
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while inbox.has_awaiting(CID) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the delivered message is still waiting");
     }
 
     /// A turn whose status a CLI run's fallback already wrote is skipped

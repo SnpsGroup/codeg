@@ -159,6 +159,14 @@ pub fn build_router_with_srn(
             post(handlers::inbound_queue::inbound_queue_resolve),
         )
         .route(
+            "/inbound_queue_deliver",
+            post(handlers::inbound_queue::inbound_queue_deliver),
+        )
+        .route(
+            "/inbound_queue_discard",
+            post(handlers::inbound_queue::inbound_queue_discard),
+        )
+        .route(
             "/get_question_settings",
             post(handlers::question::get_question_settings),
         )

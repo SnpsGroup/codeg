@@ -4499,7 +4499,12 @@
         "sanitized": "Des caractères cachés (caractères de mise en forme ou d’étiquette invisibles) ont été supprimés de ce message. Ce que vous voyez est ce que l’agent recevra.",
         "approve": "Approuver",
         "reject": "Rejeter",
-        "submitError": "L’opération a échoué. Réessayez."
+        "submitError": "L’opération a échoué. Réessayez.",
+        "awaiting": "Approuvé, envoi dès que l’agent est prêt",
+        "lastError": "La dernière tentative d’envoi a échoué : {error}",
+        "discard": "Abandonner",
+        "sending": "Envoi à l’agent",
+        "retry": "Réessayer"
       },
       "inboundQueue": {
         "menuLabel": "Boîte de réception externe",

@@ -4499,7 +4499,12 @@
         "sanitized": "Se eliminaron caracteres ocultos (caracteres de formato o etiquetas invisibles) de este mensaje. Lo que ves es lo que recibirá el agente.",
         "approve": "Aprobar",
         "reject": "Rechazar",
-        "submitError": "No se pudo completar. Inténtalo de nuevo."
+        "submitError": "No se pudo completar. Inténtalo de nuevo.",
+        "awaiting": "Aprobado, se enviará cuando el agente esté listo",
+        "lastError": "El último intento de envío falló: {error}",
+        "discard": "Descartar",
+        "sending": "Enviando al agente",
+        "retry": "Reintentar"
       },
       "inboundQueue": {
         "menuLabel": "Bandeja de entrada externa",

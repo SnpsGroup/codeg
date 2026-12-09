@@ -357,12 +357,25 @@ pub struct SentReply {
     pub sent_at: DateTime<Utc>,
 }
 
+/// An approved message that has not reached the agent yet.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AwaitingMessage {
+    #[serde(flatten)]
+    pub message: InboundMessage,
+    /// Why the last attempt to send it failed, when one did.
+    pub last_error: Option<String>,
+    /// It is being handed to the agent right now.
+    pub sending: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InboundSubscription {
     pub conversation_id: i32,
     pub address: String,
     pub discoverable: bool,
     pub pending: Vec<InboundMessage>,
+    /// Approved, oldest first, waiting for the agent to be free.
+    pub awaiting: Vec<AwaitingMessage>,
     pub replies: Vec<SentReply>,
 }
 
@@ -377,7 +390,15 @@ struct Pending {
     msg: InboundMessage,
     reply: Option<ReplyTarget>,
     /// `None` only in tests.
-    acker: Option<Acker>,
+    acker: Option<DeliveryAcker>,
+}
+
+/// What tells the broker it is done with a delivery: see [`ack`].
+enum DeliveryAcker {
+    Broker(Acker),
+    /// Counts its acks, so tests can see when one happens.
+    #[cfg(test)]
+    Counted(Arc<std::sync::atomic::AtomicUsize>),
 }
 
 struct Approved {
@@ -386,11 +407,40 @@ struct Approved {
     target: ReplyTarget,
 }
 
+/// An approved message on its way to the agent. The backend owns it until a
+/// prompt carrying it has been handed to the agent: only then is the delivery
+/// acked and the entry dropped.
+struct Delivering {
+    msg: InboundMessage,
+    prompt: String,
+    /// `None` only in tests.
+    acker: Option<DeliveryAcker>,
+    last_error: Option<String>,
+}
+
+/// How [`Mailbox::resolve`] ended.
+enum Resolved {
+    /// Moved to `awaiting`, unacked.
+    Approved,
+    /// Dropped; the broker is done with it once this acker is acked.
+    Rejected(Option<DeliveryAcker>),
+}
+
 /// What a subscription remembers about its messages. Kept free of broker
 /// handles so the approval and reply rules can be tested directly.
 #[derive(Default)]
 struct Mailbox {
     pending: Vec<Pending>,
+    /// Approved, oldest first, not yet handed to the agent.
+    awaiting: VecDeque<Delivering>,
+    /// A delivery is sending the head of `awaiting` and has not settled it
+    /// yet: one delivery at a time per conversation, so two triggers (two
+    /// tabs, a turn ending while the user approves) never send the same
+    /// message, nor two messages out of order.
+    delivering: bool,
+    /// A trigger came while `delivering`; that delivery looks again before it
+    /// lets go, so the trigger is not lost.
+    again: bool,
     approved: VecDeque<Approved>,
     replies: VecDeque<SentReply>,
 }
@@ -404,15 +454,15 @@ fn push_capped<T>(queue: &mut VecDeque<T>, item: T) {
 
 impl Mailbox {
     /// Take a pending message out; the first caller wins, a second gets `None`.
-    /// Accepting returns the prompt and, when the sender asked for a reply,
-    /// makes the message replyable.
-    fn resolve(&mut self, message_id: &str, accept: bool) -> Option<(Pending, Option<String>)> {
+    /// Accepting moves it, unacked, to `awaiting` with its prompt, and, when
+    /// the sender asked for a reply, makes the message replyable.
+    fn resolve(&mut self, message_id: &str, accept: bool) -> Option<Resolved> {
         let index = self.pending.iter().position(|p| p.msg.id == message_id)?;
         let pending = self.pending.remove(index);
         if !accept {
-            return Some((pending, None));
+            return Some(Resolved::Rejected(pending.acker));
         }
-        if let Some(target) = pending.reply.clone() {
+        if let Some(target) = pending.reply {
             push_capped(
                 &mut self.approved,
                 Approved {
@@ -422,8 +472,90 @@ impl Mailbox {
                 },
             );
         }
-        let prompt = format_prompt(&pending.msg);
-        Some((pending, Some(prompt)))
+        self.awaiting.push_back(Delivering {
+            prompt: format_prompt(&pending.msg),
+            msg: pending.msg,
+            acker: pending.acker,
+            last_error: None,
+        });
+        Some(Resolved::Approved)
+    }
+
+    /// Start delivering the oldest approved message: its id and prompt. It
+    /// stays at the head of `awaiting`, shown as being sent, until
+    /// [`settle`](Self::settle). `None` when there is none, or when another
+    /// delivery is under way (which is then told to look again before it lets
+    /// go).
+    fn claim(&mut self) -> Option<(String, String)> {
+        if self.delivering {
+            self.again = true;
+            return None;
+        }
+        let head = self.awaiting.front()?;
+        self.delivering = true;
+        self.again = false;
+        Some((head.msg.id.clone(), head.prompt.clone()))
+    }
+
+    /// End the delivery [`claim`](Self::claim) began. `Ok`: the message
+    /// reached the agent; it is dropped and its acker handed back to be acked.
+    /// `Err`: it did not, and stays at the head of the line with the failure,
+    /// if any (`None` is a wait for a free or connected agent, which clears an
+    /// earlier failure). Returns the acker and whether a trigger came
+    /// meanwhile.
+    fn settle(
+        &mut self,
+        message_id: &str,
+        outcome: Result<(), Option<String>>,
+    ) -> (Option<DeliveryAcker>, bool) {
+        let mut acker = None;
+        if self.awaiting.front().is_some_and(|d| d.msg.id == message_id) {
+            match outcome {
+                Ok(()) => acker = self.awaiting.pop_front().and_then(|d| d.acker),
+                Err(error) => {
+                    if let Some(head) = self.awaiting.front_mut() {
+                        head.last_error = error;
+                    }
+                }
+            }
+        }
+        self.delivering = false;
+        (acker, std::mem::take(&mut self.again))
+    }
+
+    /// What clients see of `awaiting`.
+    fn awaiting_view(&self) -> Vec<AwaitingMessage> {
+        self.awaiting
+            .iter()
+            .enumerate()
+            .map(|(index, d)| AwaitingMessage {
+                message: d.msg.clone(),
+                last_error: d.last_error.clone(),
+                sending: self.delivering && index == 0,
+            })
+            .collect()
+    }
+
+    /// Drop an approved message that has not reached the agent. Its reply
+    /// permission goes with it: the agent never saw the message. Refused for
+    /// one not waiting, and for the one being sent right now.
+    fn discard(&mut self, message_id: &str) -> Result<Delivering, &'static str> {
+        let index = self
+            .awaiting
+            .iter()
+            .position(|d| d.msg.id == message_id)
+            .ok_or("message is no longer waiting to be sent")?;
+        if self.delivering && index == 0 {
+            return Err("message is already being sent to the agent");
+        }
+        if let Some(approved) = self
+            .approved
+            .iter()
+            .position(|a| a.message_id == message_id)
+        {
+            self.approved.remove(approved);
+        }
+        Ok(self.awaiting.remove(index).expect("index was just found"))
     }
 
     /// Where a reply to `message_id` may go — only for an approved message,
@@ -561,6 +693,10 @@ struct Inner {
     /// Conversations [`InboundQueueManager::unsubscribe`] has finished with.
     #[cfg(test)]
     unsubscribed: Mutex<Vec<i32>>,
+    /// Mailboxes (with an address) standing in for subscriptions, which need
+    /// a broker: see [`InboundQueueManager::with_mailbox`].
+    #[cfg(test)]
+    test_mailboxes: Mutex<HashMap<i32, (String, Mailbox)>>,
 }
 
 #[derive(Clone, Default)]
@@ -800,6 +936,7 @@ impl InboundQueueManager {
             address: sub.address.clone(),
             discoverable: sub.discoverable,
             pending: sub.mailbox.pending.iter().map(|p| p.msg.clone()).collect(),
+            awaiting: sub.mailbox.awaiting_view(),
             replies: sub.mailbox.replies.iter().cloned().collect(),
         }
     }
@@ -1005,7 +1142,7 @@ impl InboundQueueManager {
                             sanitized,
                         },
                         reply,
-                        acker: Some(delivery.acker),
+                        acker: Some(DeliveryAcker::Broker(delivery.acker)),
                     };
                     let emitter = {
                         let mut subs = self.lock();
@@ -1039,32 +1176,175 @@ impl InboundQueueManager {
         }
     }
 
-    /// Approve or reject a pending message. Returns the prompt to send when
-    /// approved. The first answer wins; a second one is an error.
+    /// Approve or reject a pending message. The first answer wins; a second
+    /// one is an error. A rejected message is acked and dropped. An approved
+    /// one waits, unacked, in `awaiting` until a delivery hands it to the
+    /// agent (`commands::inbound_queue::deliver_approved_core`) or the user
+    /// discards it.
     pub async fn resolve(
         &self,
         conversation_id: i32,
         message_id: &str,
         accept: bool,
-    ) -> Result<Option<String>, AppCommandError> {
-        let (pending, prompt, emitter) = {
-            let mut subs = self.lock();
-            let sub = subs
-                .get_mut(&conversation_id)
-                .ok_or_else(|| AppCommandError::not_found("conversation is not subscribed"))?;
-            let (pending, prompt) = sub
-                .mailbox
-                .resolve(message_id, accept)
-                .ok_or_else(|| AppCommandError::not_found("message was already handled"))?;
-            (pending, prompt, sub.emitter.clone())
-        };
-        // Approved or rejected, the broker is done with it. A stale acker
-        // (connection recovered since) means the queue it came from is gone.
-        if let Some(acker) = pending.acker.filter(|a| a.usable()) {
-            let _ = broker("ack", acker.ack(BasicAckOptions::default())).await;
+    ) -> Result<(), AppCommandError> {
+        let (resolved, emitter) = self
+            .with_mailbox(conversation_id, |_, mailbox, emitter| {
+                (mailbox.resolve(message_id, accept), emitter.clone())
+            })
+            .ok_or_else(|| AppCommandError::not_found("conversation is not subscribed"))?;
+        let resolved =
+            resolved.ok_or_else(|| AppCommandError::not_found("message was already handled"))?;
+        if let Resolved::Rejected(acker) = resolved {
+            ack(acker).await;
         }
         self.notify(&emitter, conversation_id);
-        Ok(prompt)
+        Ok(())
+    }
+
+    /// Run `f` on the conversation's mailbox, with its subscription's address
+    /// and emitter, under the subscriptions lock. `None` when the
+    /// conversation is not subscribed.
+    fn with_mailbox<R>(
+        &self,
+        conversation_id: i32,
+        f: impl FnOnce(&str, &mut Mailbox, &EventEmitter) -> R,
+    ) -> Option<R> {
+        if let Some(sub) = self.lock().get_mut(&conversation_id) {
+            return Some(f(&sub.address, &mut sub.mailbox, &sub.emitter));
+        }
+        #[cfg(test)]
+        if let Some((address, mailbox)) = self
+            .inner
+            .test_mailboxes
+            .lock()
+            .unwrap()
+            .get_mut(&conversation_id)
+        {
+            return Some(f(address, mailbox, &EventEmitter::Noop));
+        }
+        None
+    }
+
+    /// Whether the conversation has approved messages waiting for the agent.
+    pub fn has_awaiting(&self, conversation_id: i32) -> bool {
+        // A delivery under way counts: a trigger must reach `claim` to tell
+        // it to look again.
+        self.with_mailbox(conversation_id, |_, mailbox, _| {
+            mailbox.delivering || !mailbox.awaiting.is_empty()
+        })
+        .unwrap_or(false)
+    }
+
+    /// Take the conversation's oldest approved message for delivery to the
+    /// agent. `None` when there is nothing to deliver or another delivery for
+    /// this conversation is under way (it looks again before it ends).
+    pub fn claim_delivery(&self, conversation_id: i32) -> Option<DeliveryClaim> {
+        let (address, (message_id, prompt), emitter) =
+            self.with_mailbox(conversation_id, |address, mailbox, emitter| {
+                mailbox
+                    .claim()
+                    .map(|claimed| (address.to_string(), claimed, emitter.clone()))
+            })??;
+        // Clients show it as being sent.
+        self.notify(&emitter, conversation_id);
+        Some(DeliveryClaim {
+            manager: self.clone(),
+            conversation_id,
+            address,
+            message_id,
+            prompt,
+            settled: false,
+        })
+    }
+
+    /// End a claimed delivery in the subscription it was claimed in (see
+    /// [`Mailbox::settle`]). A later subscription (another address) is left
+    /// alone: the queue the message came from is gone. Returns the acker to
+    /// ack, whether a trigger came meanwhile, and the emitter to notify.
+    fn settle_delivery(
+        &self,
+        conversation_id: i32,
+        claimed_in: &str,
+        message_id: &str,
+        outcome: Result<(), Option<String>>,
+    ) -> (Option<DeliveryAcker>, bool, Option<EventEmitter>) {
+        self.with_mailbox(conversation_id, |address, mailbox, emitter| {
+            if address != claimed_in {
+                return (None, false, None);
+            }
+            let (acker, again) = mailbox.settle(message_id, outcome);
+            (acker, again, Some(emitter.clone()))
+        })
+        .unwrap_or((None, false, None))
+    }
+
+    /// Drop an approved message that has not reached the agent yet, and ack
+    /// it. An error when it is not waiting (delivered or discarded), or is
+    /// being sent right now.
+    pub async fn discard(
+        &self,
+        conversation_id: i32,
+        message_id: &str,
+    ) -> Result<(), AppCommandError> {
+        let (discarded, emitter) = self
+            .with_mailbox(conversation_id, |_, mailbox, emitter| {
+                (mailbox.discard(message_id), emitter.clone())
+            })
+            .ok_or_else(|| AppCommandError::not_found("conversation is not subscribed"))?;
+        let discarded = discarded.map_err(AppCommandError::not_found)?;
+        ack(discarded.acker).await;
+        self.notify(&emitter, conversation_id);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn insert_test_mailbox(&self, conversation_id: i32, address: &str, mailbox: Mailbox) {
+        self.inner
+            .test_mailboxes
+            .lock()
+            .unwrap()
+            .insert(conversation_id, (address.to_string(), mailbox));
+    }
+
+    /// A stand-in subscription at `address` whose messages `ids` were
+    /// approved, in that order.
+    /// Returns the count of their acks.
+    #[cfg(test)]
+    pub(crate) fn approved_for_test(
+        &self,
+        conversation_id: i32,
+        address: &str,
+        ids: &[&str],
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut mailbox = Mailbox::default();
+        for id in ids {
+            mailbox.pending.push(Pending {
+                msg: InboundMessage {
+                    id: (*id).into(),
+                    sender: "alice".into(),
+                    text: format!("text of {id}"),
+                    received_at: Utc::now(),
+                    wants_reply: false,
+                    sanitized: false,
+                },
+                reply: None,
+                acker: Some(DeliveryAcker::Counted(acks.clone())),
+            });
+            assert!(matches!(
+                mailbox.resolve(id, true),
+                Some(Resolved::Approved)
+            ));
+        }
+        self.insert_test_mailbox(conversation_id, address, mailbox);
+        acks
+    }
+
+    /// What a client would see in `awaiting`.
+    #[cfg(test)]
+    pub(crate) fn awaiting_for_test(&self, conversation_id: i32) -> Vec<AwaitingMessage> {
+        self.with_mailbox(conversation_id, |_, mailbox, _| mailbox.awaiting_view())
+            .unwrap_or_default()
     }
 
     /// Send the agent's reply to the sender of an approved message.
@@ -1210,6 +1490,80 @@ impl InboundQueueManager {
         let ids: Vec<i32> = self.lock().keys().copied().collect();
         for id in ids {
             self.unsubscribe(id).await;
+        }
+    }
+}
+
+/// Tell the broker it is done with a delivery. A stale acker (connection
+/// recovered since) means the queue it came from is gone: nothing to do.
+async fn ack(acker: Option<DeliveryAcker>) {
+    match acker {
+        Some(DeliveryAcker::Broker(acker)) if acker.usable() => {
+            let _ = broker("ack", acker.ack(BasicAckOptions::default())).await;
+        }
+        #[cfg(test)]
+        Some(DeliveryAcker::Counted(acks)) => {
+            acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        _ => {}
+    }
+}
+
+/// The head of a conversation's approved messages, claimed for delivery by
+/// [`InboundQueueManager::claim_delivery`]. Settle it with
+/// [`delivered`](Self::delivered) or [`put_back`](Self::put_back). Dropped
+/// unsettled (a panic, a cancelled future), it ends the delivery and the
+/// message stays where it is: an approved message is never lost on the way.
+pub struct DeliveryClaim {
+    manager: InboundQueueManager,
+    conversation_id: i32,
+    address: String,
+    message_id: String,
+    prompt: String,
+    settled: bool,
+}
+
+impl DeliveryClaim {
+    /// The prompt to hand to the agent.
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    fn settle(&mut self, outcome: Result<(), Option<String>>) -> (Option<DeliveryAcker>, bool) {
+        self.settled = true;
+        let (acker, again, emitter) = self.manager.settle_delivery(
+            self.conversation_id,
+            &self.address,
+            &self.message_id,
+            outcome,
+        );
+        if let Some(emitter) = emitter {
+            self.manager.notify(&emitter, self.conversation_id);
+        }
+        (acker, again)
+    }
+
+    /// The prompt reached the agent: drop the message, then ack the
+    /// delivery. Returns whether another trigger came meanwhile.
+    pub async fn delivered(mut self) -> bool {
+        let (acker, again) = self.settle(Ok(()));
+        ack(acker).await;
+        again
+    }
+
+    /// The prompt did not reach the agent: the message stays at the head of
+    /// the line, with `error` when the attempt failed; `None` (a wait for a
+    /// free or connected agent) clears an earlier one. Returns whether
+    /// another trigger came meanwhile.
+    pub fn put_back(mut self, error: Option<String>) -> bool {
+        self.settle(Err(error)).1
+    }
+}
+
+impl Drop for DeliveryClaim {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(Err(None));
         }
     }
 }
@@ -1748,13 +2102,179 @@ mod tests {
     fn only_the_first_resolution_wins() {
         let mut mailbox = Mailbox::default();
         mailbox.pending.push(pending("m1", None));
-        let (_, prompt) = mailbox.resolve("m1", true).unwrap();
+        assert!(matches!(
+            mailbox.resolve("m1", true),
+            Some(Resolved::Approved)
+        ));
         assert_eq!(
-            prompt.unwrap(),
+            mailbox.awaiting[0].prompt,
             "[External message from \"alice\" via AMQP]\n\nhello"
         );
         assert!(mailbox.resolve("m1", true).is_none());
+        assert!(mailbox.resolve("m1", false).is_none());
         assert!(mailbox.resolve("unknown", true).is_none());
+    }
+
+    /// Approving hands nothing back to ack: the message, with its acker,
+    /// stays in the backend's hands until it reaches the agent. Rejecting
+    /// hands the acker back and keeps nothing.
+    #[test]
+    fn an_approved_message_is_kept_unacked_until_delivered() {
+        let mut mailbox = Mailbox::default();
+        mailbox.pending.push(pending("m1", None));
+        mailbox.pending.push(pending("m2", None));
+        mailbox.pending.push(pending("m3", None));
+
+        assert!(matches!(
+            mailbox.resolve("m2", true),
+            Some(Resolved::Approved)
+        ));
+        assert!(matches!(
+            mailbox.resolve("m1", true),
+            Some(Resolved::Approved)
+        ));
+        assert!(matches!(
+            mailbox.resolve("m3", false),
+            Some(Resolved::Rejected(_))
+        ));
+        assert!(mailbox.pending.is_empty());
+        // In approval order; the rejected one is gone.
+        let ids: Vec<_> = mailbox.awaiting.iter().map(|d| d.msg.id.as_str()).collect();
+        assert_eq!(ids, ["m2", "m1"]);
+        assert!(mailbox.awaiting.iter().all(|d| d.last_error.is_none()));
+    }
+
+    /// One delivery at a time; a message that did not reach the agent stays
+    /// at the head of the line, and a trigger that came meanwhile is
+    /// reported, not lost.
+    #[test]
+    fn a_claimed_message_is_delivered_once_and_in_order() {
+        let mut mailbox = Mailbox::default();
+        for id in ["m1", "m2"] {
+            mailbox.pending.push(pending(id, None));
+            mailbox.resolve(id, true).unwrap();
+        }
+        let (first, _) = mailbox.claim().unwrap();
+        assert_eq!(first, "m1");
+        // Still shown, as being sent.
+        let view = mailbox.awaiting_view();
+        assert_eq!(view.len(), 2);
+        assert!(view[0].sending && !view[1].sending);
+        assert!(mailbox.claim().is_none(), "one delivery at a time");
+        // It failed, and a trigger came meanwhile.
+        let (acker, again) = mailbox.settle("m1", Err(Some("boom".into())));
+        assert!(acker.is_none() && again);
+        assert_eq!(mailbox.awaiting[0].msg.id, "m1");
+        assert_eq!(mailbox.awaiting[0].last_error.as_deref(), Some("boom"));
+        assert!(!mailbox.awaiting_view()[0].sending);
+
+        // A plain wait (busy or no connection) clears the failure; no
+        // trigger came.
+        mailbox.claim().unwrap();
+        assert!(!mailbox.settle("m1", Err(None)).1);
+        assert!(mailbox.awaiting[0].last_error.is_none());
+
+        // Delivered: gone, and the next one is up.
+        let (delivered, _) = mailbox.claim().unwrap();
+        assert_eq!(delivered, "m1");
+        assert!(!mailbox.settle("m1", Ok(())).1);
+        assert_eq!(mailbox.claim().unwrap().0, "m2");
+    }
+
+    /// Discarding drops a waiting message and the reply it allowed; it is no
+    /// longer deliverable, and a message being sent cannot be discarded.
+    #[test]
+    fn discarding_drops_the_message_and_its_reply_permission() {
+        let mut mailbox = Mailbox::default();
+        for id in ["m1", "m2"] {
+            mailbox.pending.push(pending(id, Some("sender.q")));
+            mailbox.resolve(id, true).unwrap();
+        }
+        assert!(mailbox.discard("m2").is_ok());
+        assert_eq!(
+            mailbox.discard("m2").err(),
+            Some("message is no longer waiting to be sent")
+        );
+        assert!(mailbox.take_reply_target("m2").is_none());
+        assert_eq!(mailbox.awaiting.len(), 1);
+
+        mailbox.claim().unwrap();
+        assert_eq!(
+            mailbox.discard("m1").err(),
+            Some("message is already being sent to the agent")
+        );
+        mailbox.settle("m1", Ok(()));
+        assert!(mailbox.awaiting.is_empty());
+        // A delivered message keeps its reply permission.
+        assert!(mailbox.take_reply_target("m1").is_some());
+    }
+
+    fn counted(id: &str, acks: &Arc<std::sync::atomic::AtomicUsize>) -> Pending {
+        Pending {
+            acker: Some(DeliveryAcker::Counted(acks.clone())),
+            ..pending(id, None)
+        }
+    }
+
+    fn acked(acks: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        acks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The manager's side: `resolve` keeps an approved message unacked (and
+    /// refuses a second answer), a rejected one is acked, `discard` acks and
+    /// drops once, and a claim dropped without being settled leaves its
+    /// message in place.
+    #[tokio::test]
+    async fn the_manager_owns_an_approved_message_until_it_is_settled() {
+        let manager = InboundQueueManager::new();
+        let acks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut mailbox = Mailbox::default();
+        mailbox.pending.push(counted("m1", &acks));
+        mailbox.pending.push(counted("m2", &acks));
+        manager.insert_test_mailbox(5, "codeg.s.5", mailbox);
+
+        manager.resolve(5, "m1", true).await.unwrap();
+        assert_eq!(acked(&acks), 0, "approving does not ack");
+        assert!(manager.resolve(5, "m1", true).await.is_err());
+        assert!(manager.resolve(5, "m1", false).await.is_err());
+        assert!(manager.has_awaiting(5));
+        assert_eq!(manager.awaiting_for_test(5)[0].message.id, "m1");
+        manager.resolve(5, "m2", false).await.unwrap();
+        assert_eq!(acked(&acks), 1, "rejecting acks");
+
+        // A claim dropped unsettled (a cancelled or panicking delivery).
+        let claim = manager.claim_delivery(5).unwrap();
+        assert!(claim.prompt().ends_with("hello"));
+        assert!(manager.awaiting_for_test(5)[0].sending);
+        // Still counts as waiting, so a turn's end reaches `claim`...
+        assert!(manager.has_awaiting(5));
+        // ...which tells the delivery under way to look again.
+        assert!(manager.claim_delivery(5).is_none(), "one at a time");
+        assert!(manager.discard(5, "m1").await.is_err(), "being sent");
+        drop(claim);
+        assert!(manager.has_awaiting(5));
+        assert!(!manager.awaiting_for_test(5)[0].sending);
+        assert_eq!(acked(&acks), 1);
+
+        manager.discard(5, "m1").await.unwrap();
+        assert_eq!(acked(&acks), 2, "discarding acks");
+        assert!(manager.discard(5, "m1").await.is_err());
+        assert!(!manager.has_awaiting(5));
+        assert!(manager.discard(6, "m1").await.is_err(), "not subscribed");
+    }
+
+    /// A trigger that comes while a delivery is under way is not lost: the
+    /// delivery hears of it when it settles.
+    #[tokio::test]
+    async fn a_trigger_during_a_delivery_is_handed_to_it() {
+        let manager = InboundQueueManager::new();
+        manager.approved_for_test(5, "codeg.s.5", &["m1"]);
+        let claim = manager.claim_delivery(5).unwrap();
+        assert!(manager.has_awaiting(5));
+        assert!(manager.claim_delivery(5).is_none());
+        assert!(claim.put_back(None), "the trigger is reported");
+        let claim = manager.claim_delivery(5).unwrap();
+        assert!(!claim.put_back(None), "and only once");
     }
 
     #[test]
@@ -1765,9 +2285,12 @@ mod tests {
         mailbox.pending.push(pending("silent", None));
         mailbox.pending.push(pending("waiting", Some("sender.q")));
 
-        let (_, prompt) = mailbox.resolve("wants", true).unwrap();
-        assert!(prompt.unwrap().contains("id=wants"));
-        assert!(mailbox.resolve("rejected", false).unwrap().1.is_none());
+        mailbox.resolve("wants", true).unwrap();
+        assert!(mailbox.awaiting[0].prompt.contains("id=wants"));
+        assert!(matches!(
+            mailbox.resolve("rejected", false),
+            Some(Resolved::Rejected(_))
+        ));
         mailbox.resolve("silent", true).unwrap();
 
         // Rejected, never asked for a reply, still pending, unknown.
@@ -1886,8 +2409,8 @@ mod tests {
 
         // No reply before approval; one after, to the sender's queue.
         assert!(manager.reply(7, &pending[0].id, "too early").await.is_err());
-        let prompt = manager.resolve(7, &pending[0].id, true).await.unwrap();
-        assert!(prompt.unwrap().ends_with("please confirm"));
+        manager.resolve(7, &pending[0].id, true).await.unwrap();
+        assert_eq!(manager.list()[0].awaiting[0].message.text, "please confirm");
         assert!(manager.resolve(7, &pending[0].id, true).await.is_err());
         manager.reply(7, &pending[0].id, "confirmed").await.unwrap();
         let reply = replies.next().await.unwrap().unwrap();
@@ -1918,6 +2441,10 @@ mod tests {
         manager.resolve(7, &lost.id, true).await.unwrap();
         assert!(manager.reply(7, &lost.id, "nobody hears").await.is_err());
         assert_eq!(manager.list()[0].replies.len(), 1);
+        // Approved messages wait, unacked, until delivered or discarded.
+        assert_eq!(manager.list()[0].awaiting.len(), 2);
+        manager.discard(7, &lost.id).await.unwrap();
+        assert_eq!(manager.list()[0].awaiting.len(), 1);
 
         // Discovery: answered with the session's address, and no card.
         send(

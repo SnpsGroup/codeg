@@ -2266,6 +2266,8 @@ mod tauri_app {
                 crate::commands::inbound_queue::inbound_queue_unsubscribe,
                 crate::commands::inbound_queue::inbound_queue_list,
                 crate::commands::inbound_queue::inbound_queue_resolve,
+                crate::commands::inbound_queue::inbound_queue_deliver,
+                crate::commands::inbound_queue::inbound_queue_discard,
                 question_commands::get_question_settings,
                 question_commands::set_question_settings,
                 session_info_commands::get_session_info_settings,

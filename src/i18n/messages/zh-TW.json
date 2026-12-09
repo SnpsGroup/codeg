@@ -4499,7 +4499,12 @@
         "sanitized": "已從此訊息中移除隱藏字元（不可見的格式字元或標籤字元）。你看到的內容就是智慧體將收到的內容。",
         "approve": "核准",
         "reject": "拒絕",
-        "submitError": "操作未完成，請再試一次。"
+        "submitError": "操作未完成，請再試一次。",
+        "awaiting": "已核准，代理就緒後傳送",
+        "lastError": "上次傳送失敗：{error}",
+        "discard": "捨棄",
+        "sending": "正在傳送給代理",
+        "retry": "重試"
       },
       "inboundQueue": {
         "menuLabel": "外部收件匣",

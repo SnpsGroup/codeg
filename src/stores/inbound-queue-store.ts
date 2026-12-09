@@ -1,9 +1,14 @@
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
 import { create } from "zustand"
-import { getInboundQueueSettings, inboundQueueList } from "@/lib/api"
+import {
+  getInboundQueueSettings,
+  inboundQueueDeliver,
+  inboundQueueList,
+} from "@/lib/api"
 import { onTransportReconnect, subscribe } from "@/lib/platform"
 import {
   INBOUND_QUEUE_CHANGED_EVENT,
+  type InboundAwaitingMessage,
   type InboundMessage,
   type InboundSubscription,
 } from "@/lib/types"
@@ -66,6 +71,43 @@ export function useInboundPending(
   conversationId: number | null | undefined
 ): readonly InboundMessage[] {
   return useInboundSubscription(conversationId)?.pending ?? NO_MESSAGES
+}
+
+const NO_AWAITING: readonly InboundAwaitingMessage[] = []
+
+/** Approved messages the backend holds until the agent can take them, oldest
+ *  first. */
+export function useInboundAwaiting(
+  conversationId: number | null | undefined
+): readonly InboundAwaitingMessage[] {
+  return useInboundSubscription(conversationId)?.awaiting ?? NO_AWAITING
+}
+
+/**
+ * Nudge the backend to deliver approved messages when this tab's connection
+ * can take them: each time "the connection is ready and messages are waiting"
+ * becomes true — the connection coming up (after an idle disconnect or a
+ * reload), or messages showing up while it is up. The backend also delivers
+ * on approval and at every turn end; this covers a connection that comes up
+ * after both.
+ */
+export function useDeliverApprovedInbound(
+  conversationId: number | null | undefined,
+  connectionReady: boolean
+): void {
+  const waiting = useInboundAwaiting(conversationId).length > 0
+  // The conversation the condition holds for, so a switch to another one
+  // counts as a new edge.
+  const dueFor = connectionReady && waiting ? (conversationId ?? null) : null
+  const lastDueFor = useRef<number | null>(null)
+  useEffect(() => {
+    const rising = dueFor !== null && dueFor !== lastDueFor.current
+    lastDueFor.current = dueFor
+    if (!rising) return
+    inboundQueueDeliver(dueFor).catch((err) => {
+      console.error("[InboundQueue] deliver failed:", err)
+    })
+  }, [dueFor])
 }
 
 /** Restore the pristine state. Tests and the backend-scoped reset only. */

@@ -76,7 +76,33 @@ conn.channel().basic_publish(
 
 Each queue holds at most 50 messages for at most an hour; when it is full the
 broker refuses further publishes (use publisher confirms to notice). At most 20
-cards are pending per conversation.
+messages per conversation are held by codeg (pending or approved and not yet
+sent).
+
+## After approval
+
+An approved message is codeg's to deliver, not the tab's. It goes to the agent
+right away when the conversation has a live connection with no turn running.
+Otherwise it waits above the composer as "Approved, sending when the agent is
+ready", and is sent, oldest first, when the agent's current turn ends or when a
+tab's connection to the conversation comes up (after an idle disconnect, or a
+reload). While it is being handed over the card says so, and it cannot be
+discarded. Closing or reloading the tab does not lose it. A send that fails for
+another reason (not a busy or missing agent) keeps the message and shows why,
+with **Retry**; a turn end or a reconnect also tries again. **Discard** drops a
+waiting message; the agent never sees it, and it can no longer be replied to.
+A message goes only to a connected agent linked to the conversation, or, when
+there is none (before a tab's first prompt, or after the linked agent died), to
+the tab that opened the conversation last. While a linked connection is still
+coming up, or the agent is running a turn of its own, the message waits.
+
+The broker delivery is acknowledged only once the message has reached the
+agent (or was rejected or discarded), so it keeps holding one of the 20 slots
+until then. Waiting messages live in codeg's memory, like the queue itself:
+they are dropped, unsent, when the subscription ends (unsubscribe, the
+conversation closed or deleted, broker settings saved) or codeg exits. The
+order between a waiting message and prompts you queued in the composer is not
+guaranteed; neither is lost.
 
 ## Replies
 

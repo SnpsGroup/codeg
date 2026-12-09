@@ -4499,7 +4499,12 @@
         "sanitized": "Hidden characters (invisible formatting or tag characters) were removed from this message. What you see is what the agent will receive.",
         "approve": "Approve",
         "reject": "Reject",
-        "submitError": "That did not go through. Try again."
+        "submitError": "That did not go through. Try again.",
+        "awaiting": "Approved, sending when the agent is ready",
+        "lastError": "The last attempt to send it failed: {error}",
+        "discard": "Discard",
+        "sending": "Sending to the agent",
+        "retry": "Retry"
       },
       "inboundQueue": {
         "menuLabel": "External inbox",

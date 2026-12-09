@@ -8,11 +8,15 @@
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 
+use crate::acp::error::AcpError;
+use crate::acp::manager::ConnectionManager;
+use crate::acp::types::{ConnectionStatus, PromptInputBlock};
 use crate::app_error::AppCommandError;
 use crate::db::service::{app_metadata_service, conversation_service, folder_service};
+use crate::db::AppDatabase;
 use crate::inbound_queue::{
-    build_broker_uri, manager, DiscoveryInfo, InboundQueueChange, InboundSubscription,
-    INBOUND_QUEUE_CHANGED_EVENT,
+    build_broker_uri, manager, DeliveryClaim, DiscoveryInfo, InboundQueueChange,
+    InboundQueueManager, InboundSubscription, INBOUND_QUEUE_CHANGED_EVENT,
 };
 use crate::keyring_store;
 use crate::web::event_bridge::{emit_event, EventEmitter};
@@ -288,6 +292,176 @@ pub async fn inbound_queue_subscribe_core(
         .await
 }
 
+/// What one call of [`deliver_approved_core`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// No approved message was waiting, or another delivery for this
+    /// conversation is under way.
+    Nothing,
+    /// The oldest one reached the agent; it is acked and gone.
+    Sent,
+    /// It waits: no live connection, or the agent is busy with a turn.
+    Waiting,
+    /// Sending failed; it waits with `last_error` set.
+    Failed,
+}
+
+/// Approve or reject a pending message. An approved one is handed to the
+/// agent right away when it can take it; otherwise it waits in `awaiting`.
+pub async fn inbound_queue_resolve_core(
+    conn_mgr: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+    message_id: &str,
+    accept: bool,
+) -> Result<(), AppCommandError> {
+    manager()
+        .resolve(conversation_id, message_id, accept)
+        .await?;
+    if accept {
+        deliver_approved_core(conn_mgr, db, conversation_id).await;
+    }
+    Ok(())
+}
+
+/// Hand the conversation's oldest approved message to the agent, if a live
+/// connection is bound to the conversation and has no turn running. Called
+/// after an approval, when a turn completes, and by a tab whose connection
+/// became ready. Never sends the same message twice: one delivery at a time
+/// per conversation, and the message is taken out while it is being sent.
+///
+/// Runs on a task of its own, so a caller that goes away (a closed HTTP
+/// request) cannot stop it between the send and the ack.
+pub async fn deliver_approved_core(
+    conn_mgr: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+) -> Delivery {
+    deliver_approved_with(manager().clone(), conn_mgr, db, conversation_id).await
+}
+
+async fn deliver_approved_with(
+    queue: InboundQueueManager,
+    conn_mgr: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+) -> Delivery {
+    let conn_mgr = conn_mgr.clone_ref();
+    let db = AppDatabase {
+        conn: db.conn.clone(),
+    };
+    let task = tokio::spawn(async move {
+        loop {
+            let Some(claim) = queue.claim_delivery(conversation_id) else {
+                return Delivery::Nothing;
+            };
+            let (outcome, again) = deliver_one(&conn_mgr, &db, conversation_id, claim).await;
+            if !again {
+                return outcome;
+            }
+        }
+    });
+    task.await.unwrap_or_else(|err| {
+        // The claim put the message back as it unwound.
+        tracing::error!(conversation_id, %err, "inbound queue: delivery task failed");
+        Delivery::Waiting
+    })
+}
+
+async fn deliver_one(
+    conn_mgr: &ConnectionManager,
+    db: &AppDatabase,
+    conversation_id: i32,
+    claim: DeliveryClaim,
+) -> (Delivery, bool) {
+    let Some(connection_id) = live_connection_for(conn_mgr, conversation_id).await else {
+        return (Delivery::Waiting, claim.put_back(None));
+    };
+    let folder_id = match conversation_service::get_by_id(&db.conn, conversation_id).await {
+        Ok(conversation) => conversation.folder_id,
+        Err(err) => {
+            let error = format!("could not read the conversation: {err}");
+            tracing::warn!(conversation_id, %error, "inbound queue: delivery failed");
+            return (Delivery::Failed, claim.put_back(Some(error)));
+        }
+    };
+    let sent = conn_mgr
+        .send_prompt_linked(
+            db,
+            &connection_id,
+            vec![PromptInputBlock::Text {
+                text: claim.prompt().to_string(),
+            }],
+            Some(folder_id),
+            Some(conversation_id),
+            None,
+        )
+        .await;
+    match sent {
+        Ok(_) => (Delivery::Sent, claim.delivered().await),
+        // Busy, or the connection went away since it was found: the next
+        // turn end or ready connection delivers it.
+        Err(AcpError::TurnInProgress | AcpError::ConnectionNotFound(_) | AcpError::ProcessExited) => {
+            (Delivery::Waiting, claim.put_back(None))
+        }
+        Err(err) => {
+            tracing::warn!(conversation_id, %err, "inbound queue: delivery failed");
+            (Delivery::Failed, claim.put_back(Some(err.to_string())))
+        }
+    }
+}
+
+/// The connection a prompt for `conversation_id` goes to now: a linked one
+/// that is `Connected`. A linked one still coming up (neither connected nor
+/// dead) is waited for, rather than the message going to another agent
+/// process. Dead ones (`Disconnected`, `Error`; they can linger in the map)
+/// are ignored. With no live linked connection, the `Connected` one a tab
+/// opened for it that has not sent its first prompt yet (bound to the row,
+/// not linked) and that holds the row's selection authority: the latest such
+/// tab.
+///
+/// `Connected` only: a connection in an agent-initiated turn reads
+/// `Prompting` with the send gate open, and a prompt then would end that
+/// turn. A turn's end is not missed for it: the `TurnComplete` reducer sets
+/// `Connected` before the turn-end trigger sees the event.
+async fn live_connection_for(conn_mgr: &ConnectionManager, conversation_id: i32) -> Option<String> {
+    let mut linked_coming_up = false;
+    let mut bound = Vec::new();
+    for info in conn_mgr.list_connections().await {
+        let Some(state) = conn_mgr.get_state(&info.id).await else {
+            continue;
+        };
+        let state = state.read().await;
+        if matches!(
+            state.status,
+            ConnectionStatus::Disconnected | ConnectionStatus::Error
+        ) {
+            continue;
+        }
+        let up = state.status == ConnectionStatus::Connected;
+        if state.conversation_id == Some(conversation_id) {
+            if up {
+                return Some(info.id);
+            }
+            linked_coming_up = true;
+        } else if up
+            && state.conversation_id.is_none()
+            && state.selection_conversation_id == Some(conversation_id)
+        {
+            bound.push(info.id);
+        }
+    }
+    if linked_coming_up {
+        return None;
+    }
+    for id in bound {
+        if conn_mgr.selection.owns(conversation_id, &id).await {
+            return Some(id);
+        }
+    }
+    None
+}
+
 // -------- Tauri commands -----------------------------------------------------
 // The web handlers in `web::handlers::inbound_queue` mirror these one to one.
 
@@ -354,13 +528,33 @@ pub async fn inbound_queue_list() -> Result<Vec<InboundSubscription>, AppCommand
 #[cfg(feature = "tauri-runtime")]
 #[tauri::command]
 pub async fn inbound_queue_resolve(
+    conn_mgr: tauri::State<'_, ConnectionManager>,
+    db: tauri::State<'_, AppDatabase>,
     conversation_id: i32,
     message_id: String,
     accept: bool,
-) -> Result<Option<String>, AppCommandError> {
-    manager()
-        .resolve(conversation_id, &message_id, accept)
-        .await
+) -> Result<(), AppCommandError> {
+    inbound_queue_resolve_core(&conn_mgr, &db, conversation_id, &message_id, accept).await
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn inbound_queue_deliver(
+    conn_mgr: tauri::State<'_, ConnectionManager>,
+    db: tauri::State<'_, AppDatabase>,
+    conversation_id: i32,
+) -> Result<(), AppCommandError> {
+    deliver_approved_core(&conn_mgr, &db, conversation_id).await;
+    Ok(())
+}
+
+#[cfg(feature = "tauri-runtime")]
+#[tauri::command]
+pub async fn inbound_queue_discard(
+    conversation_id: i32,
+    message_id: String,
+) -> Result<(), AppCommandError> {
+    manager().discard(conversation_id, &message_id).await
 }
 
 #[cfg(test)]
@@ -614,6 +808,339 @@ mod tests {
                 Ok(_) => manager().unsubscribe(id).await,
             }
         }
+    }
+
+    fn awaiting_ids(queue: &InboundQueueManager, conversation_id: i32) -> Vec<String> {
+        queue
+            .awaiting_for_test(conversation_id)
+            .into_iter()
+            .map(|a| a.message.id)
+            .collect()
+    }
+
+    /// The texts of the prompts that reached the connection loop.
+    fn prompts_sent(
+        rx: &mut tokio::sync::mpsc::Receiver<crate::acp::connection::ConnectionCommand>,
+    ) -> Vec<String> {
+        let mut sent = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            if let crate::acp::connection::ConnectionCommand::Prompt { blocks, .. } = command {
+                for block in blocks {
+                    if let PromptInputBlock::Text { text } = block {
+                        sent.push(text);
+                    }
+                }
+            }
+        }
+        sent
+    }
+
+    /// A connected test connection launched in `dir`, linked to
+    /// `conversation_id` (or, with `linked` false, only bound to its row, as
+    /// `acp_connect` leaves a tab's fresh connection before its first prompt).
+    async fn live_connection(
+        conn_mgr: &ConnectionManager,
+        conn_id: &str,
+        dir: &str,
+        conversation_id: i32,
+        linked: bool,
+    ) -> tokio::sync::mpsc::Receiver<crate::acp::connection::ConnectionCommand> {
+        let rx = conn_mgr
+            .insert_test_connection_live(
+                conn_id,
+                crate::models::agent::AgentType::Codex,
+                Some(std::path::PathBuf::from(dir)),
+                EventEmitter::Noop,
+            )
+            .await;
+        if linked {
+            let state = conn_mgr.get_state(conn_id).await.unwrap();
+            state.write().await.conversation_id = Some(conversation_id);
+        } else {
+            conn_mgr
+                .bind_selection_conversation(conn_id, conversation_id, None)
+                .await
+                .unwrap();
+        }
+        rx
+    }
+
+    /// A fresh database with one conversation, in a folder at `dir`.
+    async fn seeded(dir: &str) -> (crate::db::AppDatabase, i32) {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let folder = crate::db::test_helpers::seed_folder(&db, dir).await;
+        let cid = crate::db::test_helpers::seed_conversation(
+            &db,
+            folder,
+            crate::models::agent::AgentType::Codex,
+        )
+        .await;
+        (db, cid)
+    }
+
+    fn count(acks: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        acks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// With no live connection for the conversation the message stays,
+    /// unacked, and nothing is lost.
+    #[tokio::test]
+    async fn an_approved_message_waits_for_a_live_connection() {
+        let (db, cid) = seeded("/tmp/inbound-a").await;
+        let queue = InboundQueueManager::new();
+        let acks = queue.approved_for_test(cid, "codeg.s.a", &["m1"]);
+        let conn_mgr = ConnectionManager::new();
+        // A connection of another conversation is no target either.
+        let mut other = live_connection(&conn_mgr, "other", "/tmp/inbound-a", cid + 1, true).await;
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert_eq!(awaiting_ids(&queue, cid), ["m1"]);
+        assert!(queue.awaiting_for_test(cid)[0].last_error.is_none());
+        assert!(prompts_sent(&mut other).is_empty());
+        assert_eq!(count(&acks), 0);
+    }
+
+    /// A busy agent keeps the message waiting, unacked; the next trigger,
+    /// once the turn is over, delivers it, oldest first, and only then acks
+    /// it.
+    #[tokio::test]
+    async fn a_busy_agent_gets_the_message_after_its_turn() {
+        let (db, cid) = seeded("/tmp/inbound-b").await;
+        let queue = InboundQueueManager::new();
+        let acks = queue.approved_for_test(cid, "codeg.s.b", &["m1", "m2"]);
+        let conn_mgr = ConnectionManager::new();
+        let mut rx = live_connection(&conn_mgr, "busy", "/tmp/inbound-b", cid, true).await;
+        let state = conn_mgr.get_state("busy").await.unwrap();
+        state.write().await.turn_in_flight = true;
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert_eq!(awaiting_ids(&queue, cid), ["m1", "m2"]);
+        assert!(prompts_sent(&mut rx).is_empty());
+        assert_eq!(count(&acks), 0, "no ack before the send");
+
+        // The turn ended.
+        state.write().await.turn_in_flight = false;
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Sent);
+        assert_eq!(awaiting_ids(&queue, cid), ["m2"]);
+        let sent = prompts_sent(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].starts_with("[External message from \"alice\" via AMQP]"));
+        assert!(sent[0].ends_with("text of m1"));
+        assert_eq!(count(&acks), 1, "acked once sent");
+
+        // The new turn is running: the next one waits for it.
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert_eq!(awaiting_ids(&queue, cid), ["m2"]);
+        assert_eq!(count(&acks), 1);
+    }
+
+    /// A tab's freshly opened connection is bound to the conversation's row
+    /// but not linked until its first prompt; it is a delivery target.
+    #[tokio::test]
+    async fn a_fresh_tab_connection_receives_the_message() {
+        let (db, cid) = seeded("/tmp/inbound-c").await;
+        let queue = InboundQueueManager::new();
+        queue.approved_for_test(cid, "codeg.s.c", &["m1"]);
+        let conn_mgr = ConnectionManager::new();
+        let mut rx = live_connection(&conn_mgr, "fresh", "/tmp/inbound-c", cid, false).await;
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Sent);
+        assert!(awaiting_ids(&queue, cid).is_empty());
+        assert_eq!(prompts_sent(&mut rx).len(), 1);
+    }
+
+    /// Of two bound tabs' connections, the one holding the row's selection
+    /// authority (the latest binder) gets it, whatever the map order.
+    #[tokio::test]
+    async fn the_latest_bound_tab_gets_the_message() {
+        let (db, cid) = seeded("/tmp/inbound-e").await;
+        let queue = InboundQueueManager::new();
+        queue.approved_for_test(cid, "codeg.s.e", &["m1"]);
+        let conn_mgr = ConnectionManager::new();
+        let mut older = live_connection(&conn_mgr, "a-older", "/tmp/inbound-e", cid, false).await;
+        let mut newer = live_connection(&conn_mgr, "b-newer", "/tmp/inbound-e", cid, false).await;
+        let mut newest = live_connection(&conn_mgr, "c-newest", "/tmp/inbound-e", cid, false).await;
+        // A rebind makes the oldest one the owner again.
+        conn_mgr
+            .bind_selection_conversation("a-older", cid, None)
+            .await
+            .unwrap();
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Sent);
+        assert_eq!(prompts_sent(&mut older).len(), 1);
+        assert!(prompts_sent(&mut newer).is_empty());
+        assert!(prompts_sent(&mut newest).is_empty());
+    }
+
+    /// A linked connection that is not up (still connecting) is waited for:
+    /// the message never goes to another process merely bound to the row.
+    #[tokio::test]
+    async fn a_linked_connection_that_is_not_up_is_waited_for() {
+        let (db, cid) = seeded("/tmp/inbound-f").await;
+        let queue = InboundQueueManager::new();
+        let acks = queue.approved_for_test(cid, "codeg.s.f", &["m1"]);
+        let conn_mgr = ConnectionManager::new();
+        let mut linked = live_connection(&conn_mgr, "linked", "/tmp/inbound-f", cid, true).await;
+        conn_mgr.get_state("linked").await.unwrap().write().await.status =
+            ConnectionStatus::Connecting;
+        let mut bound = live_connection(&conn_mgr, "bound", "/tmp/inbound-f", cid, false).await;
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert_eq!(awaiting_ids(&queue, cid), ["m1"]);
+        assert!(prompts_sent(&mut linked).is_empty());
+        assert!(prompts_sent(&mut bound).is_empty());
+        assert_eq!(count(&acks), 0);
+
+        // In a turn (an agent-initiated one leaves the send gate open): not
+        // up either.
+        conn_mgr.get_state("linked").await.unwrap().write().await.status =
+            ConnectionStatus::Prompting;
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert!(prompts_sent(&mut linked).is_empty());
+        assert!(prompts_sent(&mut bound).is_empty());
+
+        conn_mgr.get_state("linked").await.unwrap().write().await.status =
+            ConnectionStatus::Connected;
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Sent);
+        assert_eq!(prompts_sent(&mut linked).len(), 1);
+        assert!(prompts_sent(&mut bound).is_empty());
+    }
+
+    /// A dead linked connection left in the map (a crashed agent) is no
+    /// reason to wait: a live linked one gets the message, and with none, the
+    /// tab's freshly bound one does.
+    #[tokio::test]
+    async fn a_dead_linked_connection_is_ignored() {
+        for status in [ConnectionStatus::Disconnected, ConnectionStatus::Error] {
+            for live_linked in [true, false] {
+                let (db, cid) = seeded("/tmp/inbound-i").await;
+                let queue = InboundQueueManager::new();
+                queue.approved_for_test(cid, "codeg.s.i", &["m1"]);
+                let conn_mgr = ConnectionManager::new();
+                // Found before or after the live one, whatever the map's order.
+                let mut dead = live_connection(&conn_mgr, "a-dead", "/tmp/inbound-i", cid, true).await;
+                conn_mgr.get_state("a-dead").await.unwrap().write().await.status = status.clone();
+                let mut live =
+                    live_connection(&conn_mgr, "b-live", "/tmp/inbound-i", cid, live_linked).await;
+
+                let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+                assert_eq!(outcome, Delivery::Sent, "{status:?} linked={live_linked}");
+                assert!(prompts_sent(&mut dead).is_empty());
+                assert_eq!(prompts_sent(&mut live).len(), 1);
+            }
+        }
+    }
+
+    /// Any other failure keeps the message, unacked, with the reason for the
+    /// card; a later plain wait clears the reason.
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_message_with_its_error() {
+        let (db, cid) = seeded("/tmp/inbound-d").await;
+        let queue = InboundQueueManager::new();
+        let acks = queue.approved_for_test(cid, "codeg.s.d", &["m1"]);
+        let conn_mgr = ConnectionManager::new();
+        // The conversation was moved out of the folder the connection runs in.
+        let mut rx = live_connection(&conn_mgr, "moved", "/tmp/elsewhere", cid, true).await;
+        conn_mgr.mark_relocated(&[cid]);
+
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Failed);
+        let awaiting = queue.awaiting_for_test(cid);
+        assert_eq!(awaiting.len(), 1);
+        assert!(awaiting[0].last_error.is_some());
+        assert!(prompts_sent(&mut rx).is_empty());
+        assert_eq!(count(&acks), 0);
+
+        // Busy now: a wait, which is not a failure.
+        conn_mgr.get_state("moved").await.unwrap().write().await.turn_in_flight = true;
+        let outcome = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(outcome, Delivery::Waiting);
+        assert!(queue.awaiting_for_test(cid)[0].last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn nothing_to_deliver_is_a_no_op() {
+        let db = crate::db::test_helpers::fresh_in_memory_db().await;
+        let queue = InboundQueueManager::new();
+        let conn_mgr = ConnectionManager::new();
+        let outcome = deliver_approved_with(queue, &conn_mgr, &db, 1).await;
+        assert_eq!(outcome, Delivery::Nothing);
+    }
+
+    /// Two triggers at once (two tabs, a turn end racing an approval) send
+    /// one prompt, never the same message twice nor the next one alongside.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_triggers_send_one_prompt() {
+        let (db, cid) = seeded("/tmp/inbound-g").await;
+        let queue = InboundQueueManager::new();
+        let acks = queue.approved_for_test(cid, "codeg.s.g", &["m1", "m2"]);
+        let conn_mgr = ConnectionManager::new();
+        let mut rx = live_connection(&conn_mgr, "idle", "/tmp/inbound-g", cid, true).await;
+
+        tokio::join!(
+            deliver_approved_with(queue.clone(), &conn_mgr, &db, cid),
+            deliver_approved_with(queue.clone(), &conn_mgr, &db, cid),
+        );
+        let sent = prompts_sent(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].ends_with("text of m1"));
+        assert_eq!(awaiting_ids(&queue, cid), ["m2"]);
+        assert_eq!(count(&acks), 1);
+    }
+
+    /// A trigger that comes while a delivery is under way makes that
+    /// delivery look again before it ends: here the first message goes, and
+    /// the delivery then tries the second (busy now, so it waits). Without
+    /// the second look it would end on `Sent`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trigger_during_a_delivery_makes_it_look_again() {
+        let (db, cid) = seeded("/tmp/inbound-h").await;
+        let queue = InboundQueueManager::new();
+        queue.approved_for_test(cid, "codeg.s.h", &["m1", "m2"]);
+        let conn_mgr = std::sync::Arc::new(ConnectionManager::new());
+        let mut rx = live_connection(&conn_mgr, "idle", "/tmp/inbound-h", cid, true).await;
+        let db = std::sync::Arc::new(db);
+
+        // Hold the connection's state: the first delivery stops at looking
+        // for a connection, with `m1` claimed.
+        let state = conn_mgr.get_state("idle").await.unwrap();
+        let held = state.write().await;
+        let first = tokio::spawn({
+            let (queue, conn_mgr, db) = (queue.clone(), conn_mgr.clone(), db.clone());
+            async move { deliver_approved_with(queue, &conn_mgr, &db, cid).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !queue
+                .awaiting_for_test(cid)
+                .first()
+                .is_some_and(|m| m.sending)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first delivery never claimed m1");
+
+        // The trigger finds a delivery under way.
+        assert!(queue.has_awaiting(cid));
+        let second = deliver_approved_with(queue.clone(), &conn_mgr, &db, cid).await;
+        assert_eq!(second, Delivery::Nothing);
+
+        drop(held);
+        assert_eq!(first.await.unwrap(), Delivery::Waiting);
+        let sent = prompts_sent(&mut rx);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].ends_with("text of m1"));
+        assert_eq!(awaiting_ids(&queue, cid), ["m2"]);
     }
 
     #[tokio::test]
